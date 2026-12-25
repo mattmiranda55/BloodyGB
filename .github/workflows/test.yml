@@ -28,6 +28,27 @@ jobs:
         run: node tests/bench.mjs ../site/bloodygb/games/tobu-tobu-girl-deluxe.gb
       - name: The website has this build
         run: git diff --exit-code --stat
+  bloodyvb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run: { working-directory: bloodyvb }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Blood
+        run: sh ../tools/install-blood.sh
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: sh tools/build.sh
+      - name: Instructions
+        run: node tests/cpu.mjs
+      - name: Whole machine
+        run: node tests/game.mjs
+      - name: Speed (for information)
+        run: node tests/bench.mjs ../site/bloodyvb/games/vuengine-platformer-demo.vb
+      - name: The website has this build
+        run: git diff --exit-code --stat
   site:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -151,6 +151,18 @@ pub fn info(mut m: Machine, what: u32) -> u32 {
         _ => 0
     }
 }
+/// The 2,048 characters as 0 to 3 per dot, 32 to a row: 256 by 512.
+@export("vb_tiles") @overflow(wrap)
+pub fn tiles(m: Machine, mut out: [u8]) -> u32 {
+    if out.len() < 131072 { return 0 }
+    for i in 0..16384u32 {
+        let w = m.board.vram[vram_at(0x78000 + i * 2)].to_u32()
+        let c = i >> 3
+        let at = (c >> 5) * 2048 + (i & 7) * 256 + (c & 31) * 8
+        for x in 0..8u32 { out[(at + x).to_u64()] = ((w >> (x * 2)) & 3).to_u8() }
+    }
+    1
+}
 @export("vb_state_size") pub fn state_size(_m: Machine) -> u32 { std.mem.size_of<Machine>().to_u32() }
 
 @export("vb_battery_get") pub fn battery_get(m: Machine, mut out: [u8]) -> u32 {

@@ -5,6 +5,7 @@ Old computers rebuilt in [Blood](https://blood-lang.org), running in the browser
 | | Machine | State |
 |---|---|---|
 | [`bloodygb/`](bloodygb) | Game Boy and Game Boy Color | Working. About 130× real time |
+| [`bloodyvb/`](bloodyvb) | Virtual Boy | Working. 20 to 70× real time. Tested on homebrew |
 
 Each emulator is its own folder with its own README, tests and benchmarks. They share one website.
 
@@ -22,7 +23,8 @@ python3 -m http.server -d site 8000
 
 ```sh
 sh tools/install-blood.sh      # Blood 0.0.22 into ~/.blood (it is pre-release, so the version matters)
-sh bloodygb/tools/build.sh     # compiles the core and copies it into site/
+sh bloodygb/tools/build.sh     # each of these compiles a core and copies it into site/
+sh bloodyvb/tools/build.sh
 node tests/site.mjs            # uses the website in Chromium (needs playwright)
 ```
 

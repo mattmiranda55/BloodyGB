@@ -52,6 +52,14 @@ export class VirtualBoy {
     v.set(io); this.e.vb_step(this.m, this.rom, this.romLen, this.io, 40);
     return new Uint32Array(this.e.memory.buffer, this.io, 37).slice();
   }
+  /** Work RAM itself, for tests that fill it. Found by its shadow through `peek`. */
+  wram() {
+    const v = new DataView(this.e.memory.buffer), end = this.m + this.size - 4;
+    for (let at = this.m; at < end; at += 4) v.setUint32(at, at, true);
+    const at = [0, 1, 2, 3].reduce((n, i) => n + this.peek(0x05000000 + i) * 2 ** (8 * i), 0);
+    this.reset();
+    return new Uint32Array(this.e.memory.buffer, at, 16384);
+  }
   save() { return this.bytes.slice(this.m, this.m + (this.e.vb_state_size(this.m) >>> 0)); }
   load(s) { this.bytes.set(s, this.m); }
 }

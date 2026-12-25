@@ -1,4 +1,4 @@
-// Use the website in a real browser: node tests/site.mjs [folder for screenshots]
+// Use the website in a real browser: node tests/site.mjs [folder for screenshots] [bloodygb or bloodyvb]
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import { join, extname, normalize } from "node:path";
 import assert from "node:assert/strict";
 const { chromium, devices } = createRequire(import.meta.url)("playwright");
 
-const root = new URL("../site/", import.meta.url).pathname, shots = process.argv[2];
+const root = new URL("../site/", import.meta.url).pathname, [, , shots, only] = process.argv;
 if (shots) await mkdir(shots, { recursive: true });
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".json": "application/json", ".txt": "text/plain" };
 // .wasm deliberately gets no useful type, like on a badly configured host.
@@ -52,6 +52,26 @@ try {
     }
     await context.close();
   });
+  if (only !== "bloodyvb") await gameBoy();
+  if (only !== "bloodygb") await virtualBoy();
+  assert.deepEqual(problems, []);
+  console.log("all good");
+} catch (e) {
+  console.error("FAILED:", e.message, "\n", problems.join("\n")); process.exitCode = 1;
+} finally { await browser.close(); server.close(); }
+
+/** A one-file ZIP. */
+function zip(name, data) {
+  const { deflateRawSync } = createRequire(import.meta.url)("node:zlib"), d = deflateRawSync(data), n = Buffer.from(name);
+  const local = Buffer.alloc(30), dir = Buffer.alloc(46), end = Buffer.alloc(22);
+  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(8, 8); local.writeUInt32LE(d.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(n.length, 26);
+  dir.writeUInt32LE(0x02014b50, 0); dir.writeUInt16LE(8, 10); dir.writeUInt32LE(d.length, 20); dir.writeUInt32LE(data.length, 24); dir.writeUInt16LE(n.length, 28);
+  const at = 30 + n.length + d.length;
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(46 + n.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([local, n, d, dir, n, end]);
+}
+
+async function gameBoy() {
   const page = await visit({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 });
   await step("starts with a picture behind the button", async () => {
     await page.evaluate(() => document.fonts.ready);
@@ -137,21 +157,31 @@ try {
     assert.ok(await phone.$eval("[data-b='7']", (e) => e.classList.contains("on")));
     await fire("pointerup", box.x + 5, box.y + 5);
     assert.ok(!await phone.$eval("[data-b='7']", (e) => e.classList.contains("on")));
-    await snap(phone, "8-phone-playing");
+    await snap(phone, "8-phone-playing"); await phone.context().close();
   });
-  assert.deepEqual(problems, []);
-  console.log("all good");
-} catch (e) {
-  console.error("FAILED:", e.message, "\n", problems.join("\n")); process.exitCode = 1;
-} finally { await browser.close(); server.close(); }
+  await page.context().close();
+}
 
-/** A one-file ZIP. */
-function zip(name, data) {
-  const { deflateRawSync } = createRequire(import.meta.url)("node:zlib"), d = deflateRawSync(data), n = Buffer.from(name);
-  const local = Buffer.alloc(30), dir = Buffer.alloc(46), end = Buffer.alloc(22);
-  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(8, 8); local.writeUInt32LE(d.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(n.length, 26);
-  dir.writeUInt32LE(0x02014b50, 0); dir.writeUInt16LE(8, 10); dir.writeUInt32LE(d.length, 20); dir.writeUInt32LE(data.length, 24); dir.writeUInt16LE(n.length, 28);
-  const at = 30 + n.length + d.length;
-  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(46 + n.length, 12); end.writeUInt32LE(at, 16);
-  return Buffer.concat([local, n, d, dir, n, end]);
+async function virtualBoy() {
+  await step("Virtual Boy: plays, both eyes, second pad, viewers", async () => {
+    const vb = await visit({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 }, "bloodyvb/");
+    await vb.evaluate(() => document.fonts.ready); await snap(vb, "9-vb-start", { fullPage: true });
+    assert.ok(new Set(await picture(vb)).size > 4);
+    const left = await picture(vb); await vb.selectOption("#eye", "right"); assert.notEqual(left, await picture(vb));
+    await vb.selectOption("#eye", "glasses"); assert.notEqual(left, await picture(vb)); await snap(vb, "10-vb-glasses");
+    await vb.selectOption("#eye", "left"); assert.equal(left, await picture(vb));
+    await vb.click("#start"); await vb.waitForTimeout(1500); const a = await frames(vb); await vb.waitForTimeout(1000);
+    const ran = await frames(vb) - a; assert.ok(ran > 35 && ran < 65, `${ran} frames in a second`);
+    await vb.keyboard.down("Space"); await vb.waitForTimeout(300); await vb.keyboard.up("Space");
+    const before = await picture(vb); await vb.keyboard.down("Enter"); await vb.waitForTimeout(250); await vb.keyboard.up("Enter"); await vb.waitForTimeout(1500);
+    assert.notEqual(before, await picture(vb), "start did nothing");
+    await vb.keyboard.press("Digit1"); await vb.waitForTimeout(200); await vb.click("#t-saves"); assert.equal(await vb.$eval("[aria-label='load slot 1']", (e) => e.disabled), false);
+    await vb.click("#t-tiles"); await vb.waitForTimeout(250); assert.match(await vb.textContent("#worlds"), /flat|affine|objects/);
+    await vb.click("#t-memory"); await vb.waitForTimeout(250); assert.match(await vb.textContent("#hex"), /^05000000 /); await snap(vb, "11-vb-memory"); await vb.context().close();
+    const phone = await visit({ ...devices["iPhone 14"], defaultBrowserType: undefined }, "bloodyvb/");
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "page scrolls sideways");
+    const pad = await (await phone.$$(".dpad"))[1].boundingBox();
+    await phone.tap("#start"); await phone.dispatchEvent("#pad", "pointerdown", { pointerId: 3, clientX: pad.x + pad.width - 8, clientY: pad.y + pad.height / 2, bubbles: true });
+    await snap(phone, "12-vb-phone", { fullPage: true });
+  });
 }

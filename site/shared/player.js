@@ -270,6 +270,11 @@ $("full").onclick = async () => {
   catch { toast("This browser doesn't allow full screen here"); }
 };
 
+const { save, load } = { save: "KeyS", load: "KeyL", ...config.shortcuts };
+const shortcuts = {
+  [save]: () => saveState(0).catch(fail), [load]: () => loadState(0).catch(fail),
+  KeyP: togglePause, KeyF: () => $("full").click(),
+};
 const typing = (e) => e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("select, input:not([type=range])");
 addEventListener("keydown", (e) => {
   if (typing(e) || !playing) return;
@@ -277,15 +282,10 @@ addEventListener("keydown", (e) => {
   if (onButton && (e.code === "Enter" || e.code === "Space" || (e.code.startsWith("Arrow") && e.target.closest("[role=tab], input")))) return;
   if (e.target.id === "hex" && e.code.startsWith("Arrow")) return;
   if (e.code in config.keys) { down.keys |= 1 << config.keys[e.code]; setButtons(); e.preventDefault(); wakeSound(); return; }
-  switch (e.code) {
-    case "Space": hold.fast = true; break;
-    case "Backspace": hold.rewind = true; break;
-    case "KeyS": if (!e.repeat) saveState(0).catch(fail); break;
-    case "KeyL": if (!e.repeat) loadState(0).catch(fail); break;
-    case "KeyP": if (!e.repeat) togglePause(); break;
-    case "KeyF": if (!e.repeat) $("full").click(); break;
-    default: return;
-  }
+  if (e.code === "Space") hold.fast = true;
+  else if (e.code === "Backspace") hold.rewind = true;
+  else if (!(e.code in shortcuts)) return;
+  else if (!e.repeat) shortcuts[e.code]();
   e.preventDefault();
 });
 addEventListener("keyup", (e) => {
@@ -415,7 +415,7 @@ try {
   if (!r.ok) throw new Error(`Couldn't load the bundled game (HTTP ${r.status}). You can still open your own.`);
   await insert(config.demo.name, new Uint8Array(await r.arrayBuffer()), { start: false });
   // Run ahead quietly so there is a picture behind the button.
-  for (let i = 0; i < config.demo.ahead; i++) { machine.frame(); machine.audio(); }
+  for (let i = 0; i < config.demo.ahead; i++) { if (i in (config.demo.press ?? {})) machine.buttons(config.demo.press[i], 0); machine.frame(); machine.audio(); }
   applyLook(); label("PLAY", true);
 } catch (e) { label("OPEN A GAME"); $("start").disabled = false; $("start").onclick = () => $("file").click(); fail(e); }
 showShelf().catch(fail);

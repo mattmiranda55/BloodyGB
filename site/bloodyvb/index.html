@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>BloodyVB: a Virtual Boy emulator written in Blood</title>
+<meta name="description" content="A Virtual Boy emulator written in Blood, running in your browser.">
+<meta name="theme-color" content="#0c0c0c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../shared/fonts/openmono-regular-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../shared/style.css">
+</head>
+<body style="--w:384;--h:224;--wide:768px">
+<svg width="0" height="0" aria-hidden="true" class="defs">
+  <filter id="stamp" x="-5%" y="-20%" width="110%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".045 .11" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="7"/></filter>
+  <filter id="worn" x="-3%" y="-5%" width="106%" height="110%"><feTurbulence type="fractalNoise" baseFrequency=".035" numOctaves="4" seed="3"/><feDisplacementMap in="SourceGraphic" scale="6"/></filter>
+</svg>
+
+<nav><a href="../">all machines</a></nav>
+<header>
+  <h1 aria-label="BloodyVB"><svg viewBox="0 0 38 56" aria-hidden="true"><path d="M19 1C22 9 38 23 38 37a19 19 0 0 1-38 0C0 23 16 9 19 1Z" fill="currentColor"/><path d="M5 29h28v13h-9l-2.500-4h-5L14 42H5Z" fill="#0c0c0c"/><circle cx="12" cy="35" r="2.600" fill="currentColor"/><circle cx="26" cy="35" r="2.600" fill="currentColor"/></svg><span aria-hidden="true">BLOODYVB</span></h1>
+  <p class="lead">a <mark>VIRTUAL BOY</mark> emulator written in <a href="https://blood-lang.org">Blood</a>, <br>running in your browser. No headache.</p>
+</header>
+
+<main>
+<section id="play" class="play">
+  <div class="console">
+    <div class="bezel" id="bezel">
+      <canvas id="screen" width="768" height="448" role="img" aria-label="Game screen"></canvas>
+      <button id="start" class="start" type="button" disabled><span id="start-label">LOADING</span></button>
+      <p id="toast" class="toast" role="status" aria-live="polite"></p>
+    </div>
+    <div class="bar">
+      <button id="open" type="button">open game</button>
+      <button id="pause" type="button" aria-pressed="false">pause</button>
+      <button id="reset" type="button">reset</button>
+      <button id="fast" type="button" aria-pressed="false">fast</button>
+      <button id="full" type="button">full screen</button>
+      <label class="volume">volume <input id="volume" type="range" min="0" max="100" value="60"></label>
+    </div>
+    <div class="pad two" id="pad" aria-hidden="true">
+      <div class="lr"><b data-b="5">L</b><b data-b="4">R</b></div>
+      <div class="dpad" data-bits="8,9,11,10"><i></i><i></i></div><div class="dpad" data-bits="7,14,6,15"><i></i><i></i></div>
+      <div class="ab"><b data-b="3">B</b><b data-b="2">A</b></div>
+      <div class="ss"><b data-b="13">select</b><b data-b="12">start</b></div>
+    </div>
+    <input id="file" type="file" accept=".vb,.vboy,.bin,.zip" hidden>
+  </div>
+
+  <div class="panel">
+    <div class="tabs" role="tablist" aria-label="Tools">
+      <button role="tab" id="t-game" aria-controls="p-game" aria-selected="true">game</button>
+      <button role="tab" id="t-saves" aria-controls="p-saves" aria-selected="false" tabindex="-1">saves</button>
+      <button role="tab" id="t-tiles" aria-controls="p-tiles" aria-selected="false" tabindex="-1">graphics</button>
+      <button role="tab" id="t-memory" aria-controls="p-memory" aria-selected="false" tabindex="-1">memory</button>
+    </div>
+
+    <div role="tabpanel" id="p-game" aria-labelledby="t-game">
+      <dl class="facts"><dt>playing</dt><dd id="name">nothing yet</dd><dt>eye</dt><dd><select id="eye" aria-label="Which eye to show"><option value="left">left</option><option value="right">right</option><option value="glasses">both, for red and cyan glasses</option></select></dd>
+        <dt>light</dt><dd><select id="ink" aria-label="Colour of the light"><option value="red">red</option><option value="white">white</option><option value="amber">amber</option><option value="green">green</option></select></dd>
+        <dt>ink</dt><dd><select id="look" aria-label="How to draw the screen"><option value="plain">plain pixels</option><option value="dots">halftone</option></select></dd></dl>
+      <table class="keys"><caption>keys</caption><tbody>
+        <tr><td><kbd>arrows</kbd></td><td>move</td><td><kbd>space</kbd></td><td>go fast</td></tr>
+        <tr><td><kbd>IJKL</kbd></td><td>pad 2</td><td><kbd>backspace</kbd></td><td>rewind</td></tr>
+        <tr><td><kbd>X</kbd> <kbd>Z</kbd></td><td>A, B</td><td><kbd>1</kbd></td><td>save</td></tr>
+        <tr><td><kbd>A</kbd> <kbd>S</kbd></td><td>L, R</td><td><kbd>2</kbd></td><td>load</td></tr>
+        <tr><td><kbd>enter</kbd></td><td>start</td><td><kbd>P</kbd></td><td>pause</td></tr>
+        <tr><td><kbd>shift</kbd></td><td>select</td><td><kbd>F</kbd></td><td>big</td></tr></tbody></table>
+      <p class="quiet">Gamepads work too. Drop a .vb or .zip file anywhere on the page. Games stay on your computer.</p>
+      <div id="shelf-box" hidden><h3>played before</h3><ul id="shelf" class="shelf"></ul></div>
+    </div>
+
+    <div role="tabpanel" id="p-saves" aria-labelledby="t-saves" hidden>
+      <h3>save states</h3>
+      <div id="slots" class="slots"></div>
+      <h3>cartridge save</h3>
+      <p id="battery" class="quiet"></p>
+      <p class="row"><button id="sav-out" type="button">download .sav</button><button id="sav-in" type="button">load .sav</button><button id="shot" type="button">download screenshot</button></p>
+      <input id="sav-file" type="file" accept=".sav,.srm,.ram" hidden>
+    </div>
+
+    <div role="tabpanel" id="p-tiles" aria-labelledby="t-tiles" hidden>
+      <h3>layers</h3>
+      <pre id="worlds" class="regs"></pre>
+      <h3>sound channels</h3>
+      <p class="row" id="channels"><button type="button" aria-pressed="true">wave 1</button><button type="button" aria-pressed="true">wave 2</button><button type="button" aria-pressed="true">wave 3</button><button type="button" aria-pressed="true">wave 4</button><button type="button" aria-pressed="true">sweep</button><button type="button" aria-pressed="true">noise</button></p>
+      <h3>2,048 characters</h3>
+      <figure class="sheet"><canvas id="tiles" width="256" height="512"></canvas></figure>
+    </div>
+
+    <div role="tabpanel" id="p-memory" aria-labelledby="t-memory" hidden>
+      <pre id="regs" class="regs four"></pre>
+      <p class="row" id="regions"><button type="button" data-at="7000000">rom</button><button type="button" data-at="5000000">work ram</button><button type="button" data-at="6000000">cart ram</button><button type="button" data-at="78000">characters</button><button type="button" data-at="20000">maps</button><button type="button" data-at="3D800">layers</button><button type="button" data-at="3E000">objects</button><button type="button" data-at="5F800">video regs</button>
+      <label>at <input id="at" value="05000000" maxlength="8" size="8" spellcheck="false" autocomplete="off"></label></p>
+      <pre id="hex" class="hex" tabindex="0" aria-label="Memory. Scroll to move."></pre>
+    </div>
+  </div>
+</section>
+
+<section id="tests" class="band">
+  <div class="rail"><h2><mark>ACCURATE</mark></h2><p id="total">Compared with Mednafen, instruction by instruction and dot by dot.</p></div>
+  <div id="results" class="chart"></div>
+</section>
+
+<section id="speed" class="band">
+  <div class="rail"><h2><mark>FAST</mark></h2><p>How many Virtual Boys could this browser run at once? This runs the loaded game flat out for a moment.</p>
+  <p class="row"><button id="bench" type="button">measure</button></p></div>
+  <div class="gauge"><p class="big" id="bench-out">?</p><p id="bench-note" class="quiet">times real time, on one CPU core</p></div>
+</section>
+
+<section class="band">
+  <div class="rail"><h2><mark>BLOOD ALL THROUGH</mark></h2></div>
+  <div class="text">
+    <p>The 20 MHz processor with its floating point and bit string units, the two displays, sound, timer and link port are all Blood, compiled to one <span id="size">small</span> WebAssembly file. JavaScript only moves pixels, samples and button presses in and out.</p>
+    <p>The real thing shows each eye its own picture on a column of red LEDs and a wobbling mirror. Both eyes are always computed; you see one of them flat, or both through paper glasses.</p>
+    <p>Games spend much of their time waiting for the next frame. When a loop comes round with nothing changed, the emulator jumps straight to the moment something will, to the exact cycle.</p>
+    <p><a href="https://github.com/mattmiranda55/BloodyGB/tree/main/bloodyvb">Read the source</a></p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>Comes with <a href="https://github.com/VUEngine/VUEngine-Platformer-Demo">VUEngine Platformer Demo</a> © Jorge Eremiev and Christian Radke, under MIT. <a href="../THIRD-PARTY.txt">All credits and licences</a>.</p>
+  <p>Not affiliated with Nintendo or the Blood project. Virtual Boy is a trademark of Nintendo.</p>
+</footer>
+<div id="drop" class="drop" hidden><mark>DROP IT</mark></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
