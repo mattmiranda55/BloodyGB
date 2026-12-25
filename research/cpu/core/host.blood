@@ -1,0 +1,79 @@
+namespace gbproto
+
+@repr(C)
+pub struct FlatBus { n: u32, addr: [u16; 8], val: [u8; 8], kind: [u8; 8], mem: [u8; 65536] }
+@inline(always) @overflow(wrap)
+fn note(mut b: FlatBus, at: u16, v: u8, k: u8) {
+    let i = (b.n & 7).to_u64()
+    b.addr[i] = at
+    b.val[i] = v
+    b.kind[i] = k
+    b.n = b.n + 1
+}
+impl Bus for FlatBus {
+    @inline(always)
+    fn read(mut b: FlatBus, _rom: [u8], at: u16) -> u8 { let v = b.mem[at.to_u64()]; note(mut b, at, v, 1); v }
+    @inline(always)
+    fn write(mut b: FlatBus, _rom: [u8], at: u16, v: u8) { b.mem[at.to_u64()] = v; note(mut b, at, v, 2) }
+    @inline(always)
+    fn idle(mut b: FlatBus) { note(mut b, 0, 0, 0) }
+}
+
+/// Realistic shape: cartridge slice, banked map, timer ticking on every access.
+@repr(C)
+pub struct Board {
+    cycles: u32, div: u32, tima: u32, bank: u32, iflag: u32,
+    vram: [u8; 8192], wram: [u8; 8192], hram: [u8; 256],
+}
+@inline(always) @overflow(wrap)
+fn tick(mut b: Board) {
+    let old = b.div
+    b.cycles = b.cycles + 1
+    b.div = old + 4
+    if ((old & (b.div ^ 0xFFFFFFFF)) & 0x200) != 0 {
+        b.tima = b.tima + 1
+        if b.tima == 256 { b.tima = 0; b.iflag = b.iflag | 4 }
+    }
+}
+impl Bus for Board {
+    @inline(always) @overflow(wrap)
+    fn read(mut b: Board, rom: [u8], at: u16) -> u8 {
+        tick(mut b)
+        let a = at.to_u64()
+        if a < 0x4000 { if a < rom.len() { rom[a] } else { 0xFF } }
+        else if a < 0x8000 {
+            let i = (a & 0x3FFF) + b.bank.to_u64() * 0x4000
+            if i < rom.len() { rom[i] } else { 0xFF }
+        }
+        else if a < 0xA000 { b.vram[a & 0x1FFF] }
+        else if a < 0xC000 { 0xFF }
+        else if a < 0xFE00 { b.wram[a & 0x1FFF] }
+        else { b.hram[a & 0xFF] }
+    }
+    @inline(always) @overflow(wrap)
+    fn write(mut b: Board, _rom: [u8], at: u16, v: u8) {
+        tick(mut b)
+        let a = at.to_u64()
+        if a < 0x8000 { b.bank = v.to_u32() }
+        else if a < 0xA000 { b.vram[a & 0x1FFF] = v }
+        else if a < 0xC000 { }
+        else if a < 0xFE00 { b.wram[a & 0x1FFF] = v }
+        else { b.hram[a & 0xFF] = v }
+    }
+    @inline(always)
+    fn idle(mut b: Board) { tick(mut b) }
+}
+
+@repr(C) pub struct TestRig { cpu: Cpu, bus: FlatBus }
+@repr(C) pub struct Rig { cpu: Cpu, bus: Board }
+
+@export("gb_test_size") pub fn test_size() -> u32 { std.mem.size_of<TestRig>().to_u32() }
+@export("gb_rig_size") pub fn rig_size() -> u32 { std.mem.size_of<Rig>().to_u32() }
+@export("gb_test_flat")
+pub fn test_flat(mut t: TestRig) { t.bus.n = 0; step_flat(mut t.cpu, mut t.bus, []) }
+@export("gb_test_fields")
+pub fn test_fields(mut t: TestRig) { t.bus.n = 0; step_fields(mut t.cpu, mut t.bus, []) }
+@export("gb_bench_flat")
+pub fn bench_flat(mut t: Rig, rom: [u8], cycles: u32) { while t.bus.cycles < cycles { step_flat(mut t.cpu, mut t.bus, rom) } }
+@export("gb_bench_fields")
+pub fn bench_fields(mut t: Rig, rom: [u8], cycles: u32) { while t.bus.cycles < cycles { step_fields(mut t.cpu, mut t.bus, rom) } }

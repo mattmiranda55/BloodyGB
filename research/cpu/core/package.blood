@@ -1,0 +1,1 @@
+Package { name: "gbproto", ffi: Ffi { symbols: ["gb_*"] } }

@@ -1,0 +1,222 @@
+namespace gbproto
+
+pub trait Bus {
+    fn read(mut b: Self, rom: [u8], at: u16) -> u8
+    fn write(mut b: Self, rom: [u8], at: u16, v: u8)
+    fn idle(mut b: Self)
+}
+
+/// Registers in opcode order: B C D E H L F A. Slot 6 encodes (HL) in opcodes, so F lives there.
+@repr(C)
+pub struct Cpu { r: [u8; 8], sp: u16, pc: u16, ime: u8, ei: u8, halted: u8, locked: u8 }
+
+@inline(always) @overflow(wrap)
+fn pair(c: Cpu, i: u64) -> u16 { (c.r[i].to_u16() << 8) | c.r[i + 1].to_u16() }
+@inline(always) @overflow(wrap)
+fn set_pair(mut c: Cpu, i: u64, v: u16) { c.r[i] = (v >> 8).to_u8(); c.r[i + 1] = v.to_u8() }
+@inline(always) @overflow(wrap)
+fn rp(c: Cpu, p: u64) -> u16 { if p == 3 { c.sp } else { pair(c, p * 2) } }
+@inline(always) @overflow(wrap)
+fn set_rp(mut c: Cpu, p: u64, v: u16) { if p == 3 { c.sp = v } else { set_pair(mut c, p * 2, v) } }
+@inline(always) @overflow(wrap)
+fn zf(v: u8) -> u8 { if v == 0 { 0x80 } else { 0 } }
+
+@inline(always) @overflow(wrap)
+fn imm<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) -> u8 {
+    let v = b.read(rom, c.pc)
+    c.pc = c.pc + 1
+    v
+}
+@inline(always) @overflow(wrap)
+fn imm16<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) -> u16 {
+    let lo = imm(mut c, mut b, rom).to_u16()
+    let hi = imm(mut c, mut b, rom).to_u16()
+    (hi << 8) | lo
+}
+@inline(always)
+fn get<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], i: u64) -> u8 {
+    if i == 6 { b.read(rom, pair(c, 4)) } else { c.r[i] }
+}
+@inline(always)
+fn put<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], i: u64, v: u8) {
+    if i == 6 { b.write(rom, pair(c, 4), v) } else { c.r[i] = v }
+}
+@inline(always)
+fn ld<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], y: u64, z: u64) {
+    let v = get(mut c, mut b, rom, z)
+    put(mut c, mut b, rom, y, v)
+}
+@inline(always) @overflow(wrap)
+fn alu(mut c: Cpu, y: u64, v8: u8) {
+    let a = c.r[7].to_u32()
+    let v = v8.to_u32()
+    let cy = (c.r[6].to_u32() >> 4) & 1
+    match y {
+        0 => { let r = a + v; add_flags(mut c, a, v, r) }
+        1 => { let r = a + v + cy; add_flags(mut c, a, v, r) }
+        2 => { let r = a - v; c.r[6] = sub_flags(a, v, r); c.r[7] = r.to_u8() }
+        3 => { let r = a - v - cy; c.r[6] = sub_flags(a, v, r); c.r[7] = r.to_u8() }
+        4 => { let r = c.r[7] & v8; c.r[7] = r; c.r[6] = zf(r) | 0x20 }
+        5 => { let r = c.r[7] ^ v8; c.r[7] = r; c.r[6] = zf(r) }
+        6 => { let r = c.r[7] | v8; c.r[7] = r; c.r[6] = zf(r) }
+        _ => { let r = a - v; c.r[6] = sub_flags(a, v, r) }
+    }
+}
+@inline(always) @overflow(wrap)
+fn add_flags(mut c: Cpu, a: u32, v: u32, r: u32) {
+    c.r[7] = r.to_u8()
+    c.r[6] = zf(r.to_u8()) | (((a ^ v ^ r) & 0x10) << 1).to_u8() | ((r >> 4) & 0x10).to_u8()
+}
+@inline(always) @overflow(wrap)
+fn sub_flags(a: u32, v: u32, r: u32) -> u8 {
+    zf(r.to_u8()) | 0x40 | (((a ^ v ^ r) & 0x10) << 1).to_u8() | ((r >> 4) & 0x10).to_u8()
+}
+@inline(always) @overflow(wrap)
+fn inc<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], i: u64) {
+    let r = get(mut c, mut b, rom, i) + 1
+    c.r[6] = (c.r[6] & 0x10) | zf(r) | (if (r & 15) == 0 { 0x20 } else { 0 })
+    put(mut c, mut b, rom, i, r)
+}
+@inline(always) @overflow(wrap)
+fn dec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], i: u64) {
+    let r = get(mut c, mut b, rom, i) - 1
+    c.r[6] = (c.r[6] & 0x10) | 0x40 | zf(r) | (if (r & 15) == 15 { 0x20 } else { 0 })
+    put(mut c, mut b, rom, i, r)
+}
+@inline(always) @overflow(wrap)
+fn rot(mut c: Cpu, y: u64, v: u8) -> u8 {
+    let cy = (c.r[6] >> 4) & 1
+    let (r, out): (u8, u8) = match y {
+        0 => ((v << 1) | (v >> 7), v >> 7)
+        1 => ((v >> 1) | (v << 7), v & 1)
+        2 => ((v << 1) | cy, v >> 7)
+        3 => ((v >> 1) | (cy << 7), v & 1)
+        4 => (v << 1, v >> 7)
+        5 => ((v >> 1) | (v & 0x80), v & 1)
+        6 => ((v << 4) | (v >> 4), 0)
+        _ => (v >> 1, v & 1)
+    }
+    c.r[6] = zf(r) | (out << 4)
+    r
+}
+@inline(always)
+fn rota(mut c: Cpu, y: u64) {
+    let v = c.r[7]
+    c.r[7] = rot(mut c, y, v)
+    c.r[6] = c.r[6] & 0x10
+}
+@inline(never) @overflow(wrap)
+fn daa(mut c: Cpu) {
+    let f = c.r[6]
+    let a = c.r[7]
+    let adj: u8 = 0
+    let carry = f & 0x10
+    if (f & 0x20) != 0 || ((f & 0x40) == 0 && (a & 15) > 9) { adj = 6 }
+    if carry != 0 || ((f & 0x40) == 0 && a > 0x99) { adj = adj | 0x60; carry = 0x10 }
+    let r = if (f & 0x40) != 0 { a - adj } else { a + adj }
+    c.r[7] = r
+    c.r[6] = zf(r) | (f & 0x40) | carry
+}
+@inline(always) @overflow(wrap)
+fn addhl<B: Bus>(mut c: Cpu, mut b: B, p: u64) {
+    let h = pair(c, 4).to_u32()
+    let v = rp(c, p).to_u32()
+    let r = h + v
+    c.r[6] = (c.r[6] & 0x80) | (((h ^ v ^ r) & 0x1000) >> 7).to_u8() | ((r >> 12) & 0x10).to_u8()
+    set_pair(mut c, 4, r.to_u16())
+    b.idle()
+}
+@inline(always) @overflow(wrap)
+fn spe<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) -> u16 {
+    let e = imm(mut c, mut b, rom).to_u32()
+    let s = c.sp.to_u32()
+    let low = (s & 0xFF) + e
+    c.r[6] = (((s ^ e ^ low) & 0x10) << 1).to_u8() | ((low >> 4) & 0x10).to_u8()
+    let ext = if e > 127 { e | 0xFF00 } else { e }
+    (s + ext).to_u16()
+}
+@inline(always)
+fn cond(c: Cpu, y: u64) -> bool {
+    let f = c.r[6]
+    match y { 0 => (f & 0x80) == 0, 1 => (f & 0x80) != 0, 2 => (f & 0x10) == 0, _ => (f & 0x10) != 0 }
+}
+@inline(always) @overflow(wrap)
+fn jr<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], go: bool) {
+    let e = imm(mut c, mut b, rom).to_u16()
+    if go {
+        c.pc = c.pc + (if e > 127 { e | 0xFF00 } else { e })
+        b.idle()
+    }
+}
+@inline(always)
+fn jp<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], go: bool) {
+    let t = imm16(mut c, mut b, rom)
+    if go { c.pc = t; b.idle() }
+}
+@inline(always) @overflow(wrap)
+fn push<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], hi: u8, lo: u8) {
+    b.idle()
+    c.sp = c.sp - 1
+    b.write(rom, c.sp, hi)
+    c.sp = c.sp - 1
+    b.write(rom, c.sp, lo)
+}
+@inline(always) @overflow(wrap)
+fn pop<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) -> u16 {
+    let lo = b.read(rom, c.sp).to_u16()
+    c.sp = c.sp + 1
+    let hi = b.read(rom, c.sp).to_u16()
+    c.sp = c.sp + 1
+    (hi << 8) | lo
+}
+@inline(always) @overflow(wrap)
+fn call_to<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], t: u16) {
+    let pc = c.pc
+    push(mut c, mut b, rom, (pc >> 8).to_u8(), pc.to_u8())
+    c.pc = t
+}
+@inline(always)
+fn call<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], go: bool) {
+    let t = imm16(mut c, mut b, rom)
+    if go { call_to(mut c, mut b, rom, t) }
+}
+@inline(always)
+fn ret<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) {
+    c.pc = pop(mut c, mut b, rom)
+    b.idle()
+}
+@inline(always)
+fn retc<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], y: u64) {
+    b.idle()
+    if cond(c, y) { ret(mut c, mut b, rom) }
+}
+/// y: 0 (BC) 1 (DE) 2 (HL+) 3 (HL-)
+@inline(always) @overflow(wrap)
+fn ind(mut c: Cpu, p: u64) -> u16 {
+    let at = pair(c, if p > 1 { 4 } else { p * 2 })
+    if p == 2 { set_pair(mut c, 4, at + 1) }
+    if p == 3 { set_pair(mut c, 4, at - 1) }
+    at
+}
+@inline(always) @overflow(wrap)
+fn ldsp<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) {
+    let t = imm16(mut c, mut b, rom)
+    b.write(rom, t, c.sp.to_u8())
+    b.write(rom, t + 1, (c.sp >> 8).to_u8())
+}
+@inline(always)
+fn halt<B: Bus>(mut c: Cpu, mut _b: B) { c.halted = 1 }
+
+fn cb<B: Bus>(mut c: Cpu, mut b: B, rom: [u8]) {
+    let op = imm(mut c, mut b, rom)
+    let y = ((op >> 3) & 7).to_u64()
+    let z = (op & 7).to_u64()
+    let v = get(mut c, mut b, rom, z)
+    let bit = 1u8 << y.to_u8()
+    match op >> 6 {
+        0 => { let r = rot(mut c, y, v); put(mut c, mut b, rom, z, r) }
+        1 => { c.r[6] = (c.r[6] & 0x10) | 0x20 | zf(v & bit) }
+        2 => { put(mut c, mut b, rom, z, v & (bit ^ 0xFF)) }
+        _ => { put(mut c, mut b, rom, z, v | bit) }
+    }
+}
