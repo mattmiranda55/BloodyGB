@@ -149,7 +149,7 @@ fn dma_start(mut b: Board, v: u8) {
     b.dma_pos = 255
     b.dma_t = b.now + b.step.to_u64()
     b.dma_src = v.to_u16() << 8
-    b.dma_from = b.now
+    b.dma_from = b.now + (if b.cgb == 0 { 16 } else if b.step == 8 { 12 } else { 5 })
     b.dma_to = b.now + 162 * b.step.to_u64()
 }
 @inline(never) @overflow(wrap)
@@ -168,20 +168,40 @@ fn dma_sync(mut b: Board, rom: [u8]) {
 fn bus_of(b: Board, at: u16) -> u8 {
     if at < 0x8000 { 0 } else if at < 0xA000 { 1 } else if at < 0xC000 || b.cgb == 0 { 0 } else { 2 }
 }
-/// While DMA holds a bus the CPU ends up at the address DMA is reading. Returns where an access
-/// really lands: `at` itself when there is no conflict, or 0xFFFF for nowhere.
-@inline(never) @overflow(wrap)
-fn dma_clash(b: Board, at: u16) -> u16 {
-    if at >= 0xFE00 || b.dma_pos == 255 || b.dma_pos == 0 { return at }
-    let last = b.dma_src + b.dma_pos.to_u16() - 1
+/// Whether DMA holds the bus this address is on. The CPU then ends up at the address DMA is reading.
+@overflow(wrap)
+fn dma_clash(b: Board, at: u16) -> bool {
+    if b.dma_on == 0 || at >= 0xFE00 || b.dma_pos == 255 || b.dma_pos == 0 { return false }
+    let bus = bus_of(b, at)
     let src = bus_of(b, b.dma_src)
-    if b.cgb == 0 {
-        if bus_of(b, at) != src { return at }
-        return if last >= 0xE000 { last - 0x2000 } else { last }
+    if b.cgb == 0 || b.dma_src < 0xA000 && src == 1 || bus == 1 { return bus == src }
+    // On colour hardware work RAM has its own bus, but its address lines are shared.
+    bus == 2 || src == 0 || b.dma_src >= 0xE000
+}
+/// Where a clashing work RAM access lands on colour hardware when DMA reads from elsewhere.
+@overflow(wrap)
+fn dma_wram(b: Board, at: u16) -> u16 { 0xC000 | (dma_last(b) & 0x1000) | (at & 0xFFF) }
+@overflow(wrap)
+fn dma_last(b: Board) -> u16 { b.dma_src + b.dma_pos.to_u16() - 1 }
+
+@inline(never) @overflow(wrap)
+fn dma_read(b: Board, rom: [u8], at: u16) -> u8 {
+    let last = dma_last(b)
+    if b.cgb == 0 { return peek(b, rom, if last >= 0xE000 { last - 0x2000 } else { last }) }
+    if at >= 0xC000 && bus_of(b, b.dma_src) != 2 || last >= 0xE000 && at >= 0xC000 { return peek(b, rom, dma_wram(b, at)) }
+    if last >= 0xE000 { 0xFF } else { peek(b, rom, last) }
+}
+/// The byte in flight to OAM takes the CPU's value, or a mixture of both.
+@inline(never) @overflow(wrap)
+fn dma_write(mut b: Board, at: u16, v: u8) {
+    let i = (b.dma_pos - 1).to_u64()
+    if b.cgb != 0 && at >= 0xC000 {
+        if bus_of(b, b.dma_src) != 2 || b.dma_src >= 0xE000 { let k = wram_at(b, dma_wram(b, at)); b.wram[k] = v }
+        return
     }
-    if at >= 0xC000 { return if src == 1 { at } else { 0xC000 | (last & 0x1000) | (at & 0xFFF) } }
-    if b.dma_src >= 0xE000 { return if bus_of(b, at) == 1 { at } else { 0xFFFF } }
-    if bus_of(b, at) == src { last } else { at }
+    if b.cgb == 0 && b.dma_src >= 0xC000 { b.oam[i] = b.oam[i] & v }
+    else if b.cgb != 0 && at < 0xA000 && at >= 0x8000 { b.oam[i] = 0 }
+    else { b.oam[i] = v }
 }
 
 // ---- VRAM DMA (colour only): 16 bytes per block, a byte every 4 ticks at either speed.
@@ -251,13 +271,13 @@ fn rom_read(k: Cart, rom: [u8], at: u16) -> u8 {
 fn oam_x_at(at: u16) -> u64 { ((at & 0xE7) - 0xA0).to_u64() }
 
 @inline(never) @overflow(wrap)
-fn read_slow(mut b: Board, rom: [u8], at0: u16) -> u8 {
-    let at = at0
+fn read_slow(mut b: Board, rom: [u8], at: u16) -> u8 {
     if b.dma_on != 0 {
         dma_sync(mut b, rom)
-        if b.dma_on != 0 && at < 0xFE00 {
-            let to = dma_clash(b, at)
-            if to != at { return peek(b, rom, to) }
+        if dma_clash(b, at) {
+            let v = dma_read(b, rom, at)
+            if b.cgb != 0 && at < 0xA000 && at >= 0x8000 { let i = (b.dma_pos - 1).to_u64(); b.oam[i] = 0 }
+            return v
         }
     }
     if at < 0x8000 { return rom_read(b.cart, rom, at) }
@@ -277,20 +297,10 @@ fn read_slow(mut b: Board, rom: [u8], at0: u16) -> u8 {
     read_io(mut b, rom, at)
 }
 @inline(never) @overflow(wrap)
-fn write_slow(mut b: Board, rom: [u8], at0: u16, v: u8) {
-    let at = at0
+fn write_slow(mut b: Board, rom: [u8], at: u16, v: u8) {
     if b.dma_on != 0 {
         dma_sync(mut b, rom)
-        if b.dma_on != 0 && at < 0xFE00 {
-            let to = dma_clash(b, at)
-            if to != at {
-                let i = (b.dma_pos - 1).to_u64()
-                if b.cgb != 0 {
-                    if at < 0xC000 { if to < 0xA000 { b.oam[i] = 0 }; return }
-                } else if to >= 0xA000 { b.oam[i] = b.oam[i] & v; return }
-                at = to
-            }
-        }
+        if dma_clash(b, at) { dma_write(mut b, at, v); return }
     }
     if at < 0x8000 { cart_write(mut b, rom, at, v); return }
     if at < 0xA000 {
@@ -345,8 +355,8 @@ fn read_io(mut b: Board, rom: [u8], at: u16) -> u8 {
     if at >= 0xFF10 && at < 0xFF40 { return apu_read(mut b, at) }
     match at {
         0xFF00 => { 0xC0 | b.joy_sel | joy_lines(b) }
-        0xFF01 => { read_sb(b) }
-        0xFF02 => { b.sc | (if b.color != 0 { 0x7C } else { 0x7E }) }
+        0xFF01 => { if b.now >= b.serial_t { serial_done(mut b) }; read_sb(b) }
+        0xFF02 => { if b.now >= b.serial_t { serial_done(mut b) }; b.sc | (if b.color != 0 { 0x7C } else { 0x7E }) }
         0xFF04 => { (clock(b) >> 8).to_u8() }
         0xFF05 => { timer_sync(mut b); b.timer.tima }
         0xFF06 => { b.timer.tma }

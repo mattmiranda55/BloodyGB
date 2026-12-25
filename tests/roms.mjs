@@ -80,7 +80,7 @@ function plan(root) {
   for (const f of files("gambatte").filter(isRom)) {
     const n = basename(f).replace(/\.gbc?$/, "");
     for (const [m, t] of [[DMG, "dmg08"], [CGB, "cgb04c"]]) {
-      const out = n.match(new RegExp(`${t}(?:_[a-z]+\\d+[a-z]?)*_out(audio)?([0-9A-Fa-f]+)`));
+      const out = n.match(new RegExp(`${t}(?:_[a-z]+\\d+[a-z]?)*?_out(audio)?([0-9A-Fa-f]+)`));
       const png = [f.replace(/\.gbc?$/, `_${t}.png`), f.replace(/\.gbc?$/, "_dmg08_cgb04c.png")].find(existsSync);
       if (out) add("gambatte", f, m, { kind: out[1] ? "audio" : "hex", want: out[2] });
       else if (png) add("gambatte", f, m, { kind: "shot", png, frames: 15, gamb: true });

@@ -22,7 +22,7 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     m.board.dma_reg = if cgb { 0 } else { 0xFF }
     m.board.timer.reload = NEVER
     m.board.timer.reloaded = NEVER
-    m.board.timer.zero = m.board.now - (if cgb { 0x1EA4 } else { 0xABCC }) * 2
+    m.board.timer.zero = m.board.now - (if !cgb { 0xABCC } else if wants_color { 0x1EA0 } else { 0x2678 }) * 2
     m.board.timer.seen = clock(m.board)
     cart_init(mut m.board, rom)
     m.board.cart.rtc_t = half(m.board.now)
@@ -64,8 +64,9 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     ch_out(mut m.board.apu, 0)
 
     m.board.ppu.pal[0] = 0xFC
-    m.board.ppu.pal[1] = 0xFF
-    m.board.ppu.pal[2] = 0xFF
+    m.board.ppu.pal[1] = if cgb { 0 } else { 0xFF }
+    m.board.ppu.pal[2] = m.board.ppu.pal[1]
+    if cgb && !wants_color { m.board.ppu.bcps = 0x88; m.board.ppu.ocps = 0x90 }
     if m.board.color == 0 { for i in 0..3u64 { pal_update(mut m.board, i) } }
     m.board.ppu.next = NEVER
     lcdc_write(mut m.board, 0x91)
@@ -75,22 +76,31 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     timer_plan(mut m.board)
 }
 
-/// Where the screen is when the boot ROM hands over: the end of the last line, with LY already 0.
+/// Where the screen is when the boot ROM hands over: somewhere in vertical blank, `left` dots before
+/// the first line.
 @overflow(wrap)
 fn boot_ppu(mut b: Board) {
-    b.ppu.state = P_TOP
-    b.ppu.line = 153
-    b.ppu.ly = 0
-    b.ppu.cmp = 0
-    b.ppu.lyc_line = 1
-    b.ppu.lyc_bit = 4
+    let left: u64 = if b.cgb == 0 { 52 } else if b.color != 0 { 4388 } else { 2380 }
+    let line = (153 - left / 456).to_u8()
+    b.ppu.line = line
     b.ppu.mode = 1
     b.ppu.irq_mode = 1
     b.ppu.pos = 240
     b.ppu.win_y = 255
     b.ppu.wy_t = NEVER
     b.ppu.on_t = b.now
-    b.ppu.wake = b.now + (if b.cgb != 0 { 284 } else { 48 }) * 2
+    b.ppu.wake = b.now + (left % 456) * 2
+    if line == 153 {
+        b.ppu.state = P_TOP
+        b.ppu.ly = 0
+        b.ppu.cmp = 0
+        b.ppu.lyc_line = 1
+        b.ppu.lyc_bit = 4
+    } else {
+        b.ppu.state = P_VB_NEXT
+        b.ppu.ly = line
+        b.ppu.cmp = line.to_u16()
+    }
     ppu_plan(mut b)
 }
 
@@ -135,11 +145,12 @@ fn interrupt(mut c: Cpu, mut b: Board, rom: [u8]) {
     b.write(rom, c.sp, c.pc.to_u8())
     if c.sp != 0xFF0F { want = ie & b.iff & 0x1F }
     if want == 0 { c.pc = 0; return }
-    // The request is acknowledged half-way through the last cycle.
+    // The request is acknowledged during the last cycle, half-way through on DMG.
     let bit = want & (0 - want)
-    b.now = b.now - (b.step >> 1).to_u64()
+    let early = if b.cgb == 0 { 4 } else { 0 }
+    b.now = b.now - early
     if b.now >= b.next { sync_events(mut b) }
-    b.now = b.now + (b.step >> 1).to_u64()
+    b.now = b.now + early
     b.iff = b.iff & (bit ^ 0xFF)
     c.pc = match bit { 1 => 0x40, 2 => 0x48, 4 => 0x50, 8 => 0x58, _ => 0x60 }
 }
@@ -168,13 +179,14 @@ fn wake_up(mut c: Cpu, mut b: Board) {
 /// HALT. DMG looks for interrupts in the middle of each machine cycle, colour at the start.
 @overflow(wrap)
 fn sleep(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
+    if b.now >= b.halt_until { wake_up(mut c, mut b); return }
     let s = b.step.to_u64()
     let off: u64 = if b.cgb == 0 { 4 } else { 0 }
     b.now = b.now + off
     if b.now >= b.next { sync_events(mut b) }
     let hit = pending(b) != 0
     b.now = b.now + s - off
-    if !hit && b.now < b.halt_until {
+    if !hit {
         let to = min64(min64(b.next, b.halt_until), min64(limit, b.now + 140448))
         if to > b.now + off { b.now = b.now + (to - b.now - off + s - 1) / s * s }
         return
