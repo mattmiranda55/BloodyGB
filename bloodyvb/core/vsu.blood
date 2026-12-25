@@ -150,6 +150,8 @@ fn vsu_sync(mut b: Board) {
 
 @overflow(wrap)
 fn vsu_write(mut b: Board, at: u32, v32: u32) {
+    // Only the first byte of each word is connected. Games copy whole words here a byte at a time.
+    if (at & 3) != 0 { return }
     vsu_sync(mut b)
     let a = at & 0x7FC
     let v = v32 & 0xFF

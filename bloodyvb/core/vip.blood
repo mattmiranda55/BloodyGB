@@ -93,7 +93,7 @@ fn vip_write(mut b: Board, a: u32, v: u32) {
         0x42 => {
             b.vip.xpctrl = v & 0x1F02
             if (v & 1) != 0 {
-                b.vip.xpctrl = b.vip.xpctrl & 0x1F00
+                // Games reset and enable in one write, and enabling wins.
                 b.vip.drawing = 0
                 b.vip.draw_t = NEVER
                 b.vip.pending = b.vip.pending & 0x1F

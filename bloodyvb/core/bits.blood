@@ -57,7 +57,8 @@ fn bits(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
     if len != n { c.pc = c.pc - 2 } else { c.bs_have = 0 }
 }
 
-/// Find the first 0 or 1. Afterwards the string starts just past it.
+/// Find the first 0 or 1. The Sacred Tech Scroll says the string then starts just past the match;
+/// emulators proven on the commercial games stop one bit before it, and so does this.
 @overflow(wrap)
 fn search(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
     let down = (op & 1) != 0
@@ -75,16 +76,15 @@ fn search(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
     let k: u32 = 0
     while k < n && ((v >> (if down { off - k } else { off + k })) & 1) == 0 { k = k + 1 }
     let found = k < n
-    // `used` bits are finished with, including the one found.
-    let used = if found { k + 1 } else { n }
+    // Bits passed over are finished with. After a match the pointer rests one bit before it.
     c.r[29] = c.r[29] + k
-    c.r[28] = len - used
-    if down {
-        if used > off { c.r[30] = at - 4 }
-        c.r[27] = (off - used) & 31
-    } else {
-        if off + used > 31 { c.r[30] = at + 4 }
-        c.r[27] = (off + used) & 31
+    c.r[28] = len - k
+    let step = if found { k - 1 } else { k }
+    let to = if down { off - step } else { off + step }
+    if to > 31 {
+        let next = if found { 0xFFFFFFFCu32 } else { 4 }
+        c.r[30] = if down { at - next } else { at + next }
     }
+    c.r[27] = to & 31
     if found { c.f = c.f & (Z ^ 15) } else if len != n { c.pc = c.pc - 2 }
 }

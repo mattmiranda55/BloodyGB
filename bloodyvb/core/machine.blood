@@ -118,10 +118,27 @@ pub fn peek(m: Machine, rom: [u16], at: u32) -> u32 {
     (v >> ((at & 1) * 8)) & 0xFF
 }
 /// 0-31 registers, 32 PC, 33 PSW, 40 battery RAM length, 41 battery RAM changed (cleared by reading),
-/// 42 frames, 43 cycles.
+/// 42 frames, 43 cycles, 44 mode. 64 + 8n: sound channel n: on, pitch, envelope, left, right, waveform,
+/// envelope and sweep control, position. 128-159 modulation, 160-319 waveforms.
 @export("vb_info") @overflow(wrap)
 pub fn info(mut m: Machine, what: u32) -> u32 {
     if what < 32 { return m.cpu.r[what.to_u64()] }
+    if what >= 320 { return 0 }
+    if what >= 160 { return m.board.vsu.waves[(what - 160).to_u64()].to_u32() }
+    if what >= 128 { return m.board.vsu.mods[(what - 128).to_u64()].to_u32() }
+    if what >= 64 && what < 112 {
+        let i = ((what - 64) >> 3).to_u64()
+        return match what & 7 {
+            0 => m.board.vsu.v[i].on
+            1 => m.board.vsu.v[i].pitch
+            2 => m.board.vsu.v[i].env
+            3 => m.board.vsu.v[i].left
+            4 => m.board.vsu.v[i].right
+            5 => m.board.vsu.v[i].wave
+            6 => m.board.vsu.v[i].ev1
+            _ => m.board.vsu.v[i].pos
+        }
+    }
     match what {
         32 => m.cpu.pc
         33 => psw(m.cpu)
@@ -145,7 +162,7 @@ pub fn info(mut m: Machine, what: u32) -> u32 {
     for i in 0..65536u64 { m.board.sram[i] = data[i] }
 }
 
-/// For tests: load the CPU (32 registers, PC, PSW), run one instruction to its end, store it back.
+/// For tests: load the CPU (32 registers, PC, PSW, ECR, EIPC), run one instruction to its end, store it back.
 @export("vb_step") @overflow(wrap)
 pub fn step(mut m: Machine, rom: [u16], mut io: [u32]) -> u32 {
     if io.len() < 40 { return 0 }
@@ -154,6 +171,10 @@ pub fn step(mut m: Machine, rom: [u16], mut io: [u32]) -> u32 {
     m.cpu.pc = io[32]
     m.cpu.f = io[33] & 15
     m.cpu.sys = io[33] & PSW_BITS & 0xFFFFFFF0
+    m.cpu.ecr = io[34]
+    m.cpu.eipc = io[35]
+    m.cpu.mode = RUN
+    m.cpu.word = 0xFFFFFFFF
     m.cpu.bs_have = 0
     let at = m.cpu.pc
     let t = m.board.now
