@@ -341,7 +341,11 @@ pub fn audio(mut m: Machine, mut out: [f32]) -> u32 {
 @export("gb_mute") pub fn mute(mut m: Machine, bits: u32) { m.board.apu.mute = bits.to_u8() }
 
 /// Look at memory without disturbing anything.
-@export("gb_peek") pub fn host_peek(m: Machine, rom: [u8], at: u32) -> u32 { peek(m.board, rom, at.to_u16()).to_u32() }
+@export("gb_peek") pub fn host_peek(mut m: Machine, rom: [u8], at: u32) -> u32 {
+    let a = at.to_u16()
+    // Reading a hardware register only brings that hardware up to date, which would happen anyway.
+    if a >= 0xFF00 && a < 0xFF80 { read_io(mut m.board, rom, a).to_u32() } else { peek(m.board, rom, a).to_u32() }
+}
 /// 0-7 B C D E H L F A, 8 SP, 9 PC, 10 colour game, 11 colour hardware, 12 double speed,
 /// 13 battery RAM length, 14 battery RAM changed (cleared by reading), 15 frames drawn, 16 rumble.
 @export("gb_info") @overflow(wrap)

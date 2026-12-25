@@ -171,7 +171,11 @@ if (!isMainThread) {
   for (const [s, [p, n]] of Object.entries(bySuite)) console.log(`${s.padEnd(32)} ${String(p).padStart(5)} / ${n}`);
   console.log(`${jobs.length} tests in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
   const file = new URL("./known-failures.txt", import.meta.url), failed = jobs.filter((_, i) => res[i]).map((j) => j.name);
-  if (args.includes("--update")) writeFileSync(file, failed.sort().join("\n") + "\n");
+  if (args.includes("--update")) {
+    if (filter) { console.error("--update needs a full run, without a filter"); process.exit(2); }
+    writeFileSync(file, failed.sort().join("\n") + "\n");
+    writeFileSync(new URL("../../site/bloodygb/results.json", import.meta.url), JSON.stringify(bySuite) + "\n");
+  }
   else {
     const known = new Set(existsSync(file) ? readFileSync(file, "utf8").split("\n") : []);
     const fresh = failed.filter((n) => !known.has(n)), fixed = jobs.filter((j, i) => !res[i] && known.has(j.name));

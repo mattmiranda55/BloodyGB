@@ -1,0 +1,28 @@
+/// The real CPU on 64 KB of flat memory, with a log of every bus access, for single-step tests.
+namespace bloodygb
+
+@repr(C)
+pub struct FlatBus { n: u32, addr: [u16; 8], val: [u8; 8], kind: [u8; 8], mem: [u8; 65536] }
+@inline(always) @overflow(wrap)
+fn note(mut b: FlatBus, at: u16, v: u8, k: u8) {
+    let i = (b.n & 7).to_u64()
+    b.addr[i] = at; b.val[i] = v; b.kind[i] = k
+    b.n = b.n + 1
+}
+impl Bus for FlatBus {
+    @inline(always)
+    fn read(mut b: FlatBus, _rom: [u8], at: u16) -> u8 { let v = b.mem[at.to_u64()]; note(mut b, at, v, 1); v }
+    @inline(always)
+    fn write(mut b: FlatBus, _rom: [u8], at: u16, v: u8) { b.mem[at.to_u64()] = v; note(mut b, at, v, 2) }
+    @inline(always)
+    fn idle(mut b: FlatBus) { note(mut b, 0, 0, 0) }
+    @inline(always)
+    fn idle_at(mut b: FlatBus, _at: u16) { note(mut b, 0, 0, 0) }
+}
+@repr(C) pub struct Rig { cpu: Cpu, bus: FlatBus }
+@export("gb_test_size") pub fn test_size() -> u32 { std.mem.size_of<Rig>().to_u32() }
+@export("gb_test_step") pub fn test_step(mut t: Rig) {
+    t.bus.n = 0
+    let op = imm(mut t.cpu, mut t.bus, [])
+    exec(mut t.cpu, mut t.bus, [], op)
+}
