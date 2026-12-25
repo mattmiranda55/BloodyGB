@@ -116,13 +116,13 @@ footer { margin-top:clamp(56px,8vw,104px); padding-top:1.6em; border-top:1px sol
 .ss { position:absolute; left:0; right:0; bottom:0; display:flex; justify-content:center; gap:26px }
 .ss b { padding:9px 18px; border:1px solid #45413d; background:var(--card); color:var(--ink2); font-weight:400; text-transform:uppercase; letter-spacing:.04em; line-height:1.2 }
 .pad .on { filter:brightness(1.5) }
-@media (pointer:coarse) { .pad { display:block } .keys { display:none } button { padding-block:.3em } }
+.touch .pad { display:block } .touch .keys { display:none } .touch button { padding-block:.3em }
 
 .console:fullscreen { display:flex; flex-direction:column; align-items:center; justify-content:center; background:#080809 }
 .console:fullscreen .bezel { border:0; width:min(100vw,calc(100vh*160/144)); flex:none }
 .console:fullscreen .bar { display:none }
-@media (pointer:coarse) and (orientation:portrait) { .console:fullscreen .pad { width:calc(100vw - 40px) } }
-@media (pointer:coarse) and (orientation:landscape) { .console:fullscreen .pad { position:absolute; inset:auto 24px 16px; height:200px; margin:0; opacity:.75 } }
+@media (orientation:portrait) { .touch .console:fullscreen .pad { width:calc(100vw - 40px) } }
+@media (orientation:landscape) { .touch .console:fullscreen .pad { position:absolute; inset:auto 24px 16px; height:200px; margin:0; opacity:.75 } }
 
 @media (max-width:940px) { .play, .band { grid-template-columns:minmax(0,1fr) } .band { gap:1.6em } .console { max-width:640px } }
 @media (max-width:560px) { body { font-size:14px } .chart div { grid-template-columns:minmax(0,1fr) auto } .chart { gap:1em } .chart div { gap:.25em 2ch } .chart i { grid-row:2; grid-column:1/-1; height:.8em } .bar { gap:.6em 1.3em } .volume { margin-left:0 } .lead br { display:none } }

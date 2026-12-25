@@ -302,6 +302,10 @@ addEventListener("pagehide", () => { saveBattery().catch(() => {}); });
 // After a click on a control, keys should go back to the game.
 document.querySelector(".bar").addEventListener("pointerup", () => setTimeout(() => document.activeElement?.blur(), 0));
 
+// Show the touch buttons on touch screens, and on anything else as soon as it is touched.
+const touchy = () => document.documentElement.classList.add("touch");
+if (matchMedia("(pointer:coarse)").matches) touchy();
+else addEventListener("pointerdown", (e) => { if (e.pointerType === "touch") touchy(); });
 const fingers = new Map();
 function touch(e) {
   e.preventDefault();
