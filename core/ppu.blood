@@ -980,7 +980,8 @@ fn ppu_write(mut b: Board, at: u16, v: u8) {
                 b.now = w - 2 * t
                 ppu_sync(mut b)
                 if (v & 2) == 0 && (b.ppu.pos == 0 || b.ppu.in_obj != 0) { old = old & 0xFD }
-                ppu_poke(mut b, at, old | (v & 1))
+                // The tile and object fetchers see their bits a clock before the pixel output does.
+                ppu_poke(mut b, at, (old & 0xA3) | (v & 0x5C) | (v & 1))
                 b.now = w - t
                 ppu_poke(mut b, at, v)
                 if (old & 0x20) != 0 && (v & 0x20) == 0 && b.ppu.win_new != 0 { b.ppu.q_no_insert = 1 }
@@ -992,7 +993,7 @@ fn ppu_write(mut b: Board, at: u16, v: u8) {
                 b.now = w + t
                 ppu_poke(mut b, at, v)
             }
-            0xFF42 => { b.now = w - t; ppu_poke(mut b, at, v) }
+            0xFF42 => { b.now = w - 2 * t; ppu_poke(mut b, at, v) }
             0xFF43 => { b.now = w - 2 * t; ppu_poke(mut b, at, v) }
             0xFF47 | 0xFF48 | 0xFF49 => {
                 b.now = w - 2 * t
@@ -1042,7 +1043,7 @@ fn ppu_write(mut b: Board, at: u16, v: u8) {
                 b.now = w + t
                 ppu_poke(mut b, at, v)
             }
-            0xFF43 => { b.now = w - 2 * t; ppu_poke(mut b, at, v) }
+            0xFF42 | 0xFF43 => { b.now = w - 2 * t; ppu_poke(mut b, at, v) }
             _ => { ppu_poke(mut b, at, v) }
         }
     }
