@@ -4,7 +4,7 @@ A 32-bit RISC-V computer written in [Blood](https://blood-lang.org), running in 
 
 ![BloodyLinux drawing the Mandelbrot set](docs/screenshot.png)
 
-- **Real Linux**: kernel 6.18 with BusyBox and Lua, built from unmodified source. The same file boots on QEMU.
+- **Real Linux**: an unmodified 6.18 kernel, with BusyBox and Lua. The same file boots on QEMU.
 - **Quick**: 0.4 seconds from power on to a shell, then 200 to 290 million instructions a second. [Benchmarks](docs/benchmarks.md)
 - **Accurate**: passes all 75 official RISC-V tests that apply. [What was compared](docs/accuracy.md)
 - **Small**: processor, devices and terminal are one 31 KB WebAssembly file. The kernel with all its programs is a 2.2 MB download.
