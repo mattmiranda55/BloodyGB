@@ -11,9 +11,9 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     let cgb = model == 2 || (model == 0 && wants_color)
     m.board.cgb = if cgb { 1 } else { 0 }
     m.board.color = if cgb && wants_color { 1 } else { 0 }
-    m.board.step = 4
+    m.board.step = 8
     m.board.now = 0x100000
-    m.board.late_t = NEVER
+    m.board.halt_until = NEVER
     m.board.wbank = 1
     m.board.serial_t = NEVER
     m.board.joy_t = NEVER
@@ -22,10 +22,10 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     m.board.dma_reg = if cgb { 0 } else { 0xFF }
     m.board.timer.reload = NEVER
     m.board.timer.reloaded = NEVER
-    m.board.timer.zero = m.board.now - (if cgb { 0x1EA0 } else { 0xABCC })
+    m.board.timer.zero = m.board.now - (if cgb { 0x1EA4 } else { 0xABCC }) * 2
     m.board.timer.seen = clock(m.board)
     cart_init(mut m.board, rom)
-    m.board.cart.rtc_t = m.board.now
+    m.board.cart.rtc_t = half(m.board.now)
 
     let sum = if rom.len() > 0x14D { rom[0x14D] } else { 1 }
     let r: [u8; 8] = if cgb && wants_color { [0, 0, 0xFF, 0x56, 0, 0x0D, 0x80, 0x11] }
@@ -45,7 +45,7 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
     }
     boot_logo(mut m.board, rom)
 
-    let t = m.board.now
+    let t = half(m.board.now)
     m.board.apu.t = t
     m.board.apu.seq_t = t + 8192 - clock(m.board) % 8192
     m.board.apu.sample_len = 87
@@ -78,16 +78,20 @@ fn reset(mut m: Machine, rom: [u8], model: u32) {
 /// Where the screen is when the boot ROM hands over: the end of the last line, with LY already 0.
 @overflow(wrap)
 fn boot_ppu(mut b: Board) {
-    b.ppu.state = S_LAST_END
+    b.ppu.state = P_TOP
     b.ppu.line = 153
     b.ppu.ly = 0
+    b.ppu.cmp = 0
+    b.ppu.lyc_line = 1
+    b.ppu.lyc_bit = 4
     b.ppu.mode = 1
     b.ppu.irq_mode = 1
-    b.ppu.lyc_now = 1
-    b.ppu.lyc_shown = 1
-    b.ppu.left = if b.cgb != 0 { 288 } else { 52 }
-    b.ppu.line_t = b.now - (LINE - b.ppu.left).to_u64()
-    b.ppu.next = b.now + b.ppu.left.to_u64()
+    b.ppu.pos = 240
+    b.ppu.win_y = 255
+    b.ppu.wy_t = NEVER
+    b.ppu.on_t = b.now
+    b.ppu.wake = b.now + (if b.cgb != 0 { 284 } else { 48 }) * 2
+    ppu_plan(mut b)
 }
 
 /// The boot ROM leaves the header logo in video memory, and some games show it.
@@ -120,82 +124,151 @@ fn interrupt(mut c: Cpu, mut b: Board, rom: [u8]) {
     c.ime = 0
     b.idle()
     b.idle()
+    b.idle_at(c.sp)
     c.sp = c.sp - 1
     b.write(rom, c.sp, (c.pc >> 8).to_u8())
     // Pushing the high byte can overwrite IE and change, or cancel, what gets called.
     let ie = b.ie
+    if b.now >= b.next { sync_events(mut b) }
     c.sp = c.sp - 1
-    b.write(rom, c.sp, c.pc.to_u8())
-    if b.now >= b.next { sync_events(mut b, rom) }
     let want = ie & b.iff & 0x1F
-    b.idle()
+    b.write(rom, c.sp, c.pc.to_u8())
+    if c.sp != 0xFF0F { want = ie & b.iff & 0x1F }
     if want == 0 { c.pc = 0; return }
+    // The request is acknowledged half-way through the last cycle.
     let bit = want & (0 - want)
+    b.now = b.now - (b.step >> 1).to_u64()
+    if b.now >= b.next { sync_events(mut b) }
+    b.now = b.now + (b.step >> 1).to_u64()
     b.iff = b.iff & (bit ^ 0xFF)
     c.pc = match bit { 1 => 0x40, 2 => 0x48, 4 => 0x50, 8 => 0x58, _ => 0x60 }
+}
+
+@overflow(wrap)
+fn fall_asleep(mut c: Cpu, mut b: Board, rom: [u8]) {
+    if b.dma_on != 0 { dma_sync(mut b, rom) }
+    c.mode = ASLEEP
+    b.asleep = 1
+    b.halt_t = b.now
+    b.halt_until = NEVER
+    if b.hdma_block != 0 { ppu_sync(mut b); b.hdma_wake = b.ppu.mode }
+}
+@overflow(wrap)
+fn wake_up(mut c: Cpu, mut b: Board) {
+    c.mode = RUN
+    if b.dma_on != 0 {
+        // DMA was paused too.
+        b.dma_t = b.dma_t + b.now - b.halt_t
+        b.dma_to = b.dma_to + b.now - b.halt_t
+        b.dma_from = b.now
+    }
+    if b.hdma_block != 0 { ppu_sync(mut b); if b.ppu.mode == 0 && b.hdma_wake != 0 { b.hdma_go = 1 } }
+    b.asleep = 0
+}
+/// HALT. DMG looks for interrupts in the middle of each machine cycle, colour at the start.
+@overflow(wrap)
+fn sleep(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
+    let s = b.step.to_u64()
+    let off: u64 = if b.cgb == 0 { 4 } else { 0 }
+    b.now = b.now + off
+    if b.now >= b.next { sync_events(mut b) }
+    let hit = pending(b) != 0
+    b.now = b.now + s - off
+    if !hit && b.now < b.halt_until {
+        let to = min64(min64(b.next, b.halt_until), min64(limit, b.now + 140448))
+        if to > b.now + off { b.now = b.now + (to - b.now - off + s - 1) / s * s }
+        return
+    }
+    wake_up(mut c, mut b)
+    if hit && c.ime != 0 { interrupt(mut c, mut b, rom) }
 }
 
 /// STOP. With a speed switch armed it changes speed; otherwise it waits for a button.
 @overflow(wrap)
 fn stop(mut c: Cpu, mut b: Board, rom: [u8]) {
-    if b.speed_armed != 0 {
-        c.pc = c.pc + 1
-        write_div(mut b)
-        ppu_sync(mut b, rom)
-        b.speed_armed = 0
-        b.step = if b.step == 4 { 2 } else { 4 }
-        c.mode = RUN
-        // The CPU pauses while the clock settles; the divider stays at zero.
-        b.now = b.now + 0x20000 / 2 + 4
-        b.timer.zero = b.now
-        b.timer.seen = 0
-        apu_sync(mut b)
-        b.apu.seq_t = b.now + 8192
-        timer_plan(mut b)
-        return
+    let pressed = joy_lines(b) != 15
+    let busy = pending(b) != 0
+    let speed = b.speed_armed != 0 && !pressed
+    ppu_sync(mut b)
+    if !pressed { write_div(mut b) }
+    // With interrupts off the divider is held at zero for a cycle.
+    let ran: u64 = if c.ime != 0 { 4 } else { 0 }
+    if !busy { c.pc = c.pc + 1; b.now = b.now + b.step.to_u64() }
+    if !speed && !pressed { c.mode = STOPPED; return }
+    c.mode = RUN
+    if !busy { fall_asleep(mut c, mut b, rom) }
+    if !speed { return }
+    b.speed_armed = 0
+    timer_sync(mut b)
+    apu_sync(mut b)
+    let left = serial_left(b)
+    // The switch takes 0x20008 CPU clocks, the first five of which the screen does not see.
+    if b.step == 8 {
+        b.step = 4
+        if !busy { b.halt_until = b.now + 0x20004 }
+        b.timer.zero = b.now - 4 - ran
+    } else {
+        b.step = 8
+        if !busy { b.halt_until = b.now + 0x40006 }
+        b.timer.zero = b.now - 10 - ran * 2
     }
-    if joy_lines(b) != 15 { c.pc = c.pc + 1; c.mode = RUN; return }
-    skip(mut b, NEVER)
-}
-
-/// Nothing to do until the next event: jump there on the machine-cycle grid.
-@overflow(wrap)
-fn skip(mut b: Board, limit: u64) {
-    let s = b.step.to_u64()
-    let to = min64(b.next, min64(limit, b.now + 70224))
-    b.now = b.now + (if to > b.now + s { (to - b.now + s - 1) / s * s } else { s })
+    b.timer.seen = 0
+    b.apu.seq_t = half(b.timer.zero) + 8192
+    serial_div_reset(mut b, left, false)
+    timer_plan(mut b)
 }
 
 @inline(never) @overflow(wrap)
 fn step_special(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
-    if c.mode == HALT_NEW {
-        if pending(b) != 0 {
-            if c.ime != 0 { c.mode = RUN; if c.ei_before != 0 { c.pc = c.pc - 1 } } else { c.mode = HALT_BUG }
-        } else { c.mode = ASLEEP }
+    match c.mode {
+        HALT_NEW => {
+            if pending(b) == 0 {
+                fall_asleep(mut c, mut b, rom)
+                b.now = b.now + b.step.to_u64()
+                return
+            }
+            // Already pending: either the handler returns to HALT, or the next byte is read twice.
+            if c.ime != 0 { c.mode = RUN; c.pc = c.pc - 1 } else { c.mode = HALT_BUG }
+        }
+        ASLEEP => { sleep(mut c, mut b, rom, limit); return }
+        STOPPING => { stop(mut c, mut b, rom); return }
+        STOPPED => {
+            if joy_lines(b) != 15 { c.mode = RUN; b.now = b.now + 24 }
+            else { b.now = min64(limit, min64(b.next, b.now + 140448)) + 8 }
+            timer_sync(mut b)
+            b.timer.zero = b.now & 0xFFFFFFFFFFFFFFF8
+            b.timer.seen = 0
+            b.now = b.timer.zero
+            timer_plan(mut b)
+            return
+        }
+        LOCKED => { b.now = b.now + b.step.to_u64() * 16; return }
+        _ => {}
     }
-    if c.mode == ASLEEP {
-        if pending(b) == 0 { skip(mut b, limit); return }
-        // Screen interrupts land mid-cycle, early enough for HALT to notice; the timer's does not.
-        if c.ime != 0 && (pending(b) & 3) == 0 { b.idle() }
-        c.mode = RUN
-    }
-    if c.mode == STOPPING { stop(mut c, mut b, rom); return }
-    if c.mode == LOCKED { skip(mut b, limit); return }
     if c.ime != 0 && pending(b) != 0 { interrupt(mut c, mut b, rom); return }
-    let ei = c.ei
-    c.ei_before = ei
-    if ei != 0 { c.ime = 1; c.ei = 0 }
-    let op = imm(mut c, mut b, rom)
+    if c.ei != 0 { c.ime = 1; c.ei = 0 }
+    let op = fetch(mut c, mut b, rom)
     if c.mode == HALT_BUG { c.pc = c.pc - 1; c.mode = RUN }
     exec(mut c, mut b, rom, op)
 }
 
+@inline(always) @overflow(wrap)
+fn fetch(mut c: Cpu, mut b: Board, rom: [u8]) -> u8 {
+    let op = imm(mut c, mut b, rom)
+    if b.hdma_go != 0 {
+        // Video DMA takes the bus right after an opcode is read.
+        b.now = b.now - b.step.to_u64()
+        hdma_run(mut b, rom)
+        b.now = b.now + b.step.to_u64()
+    }
+    op
+}
+
 @inline(always)
 fn step(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
-    if b.now >= b.next { sync_events(mut b, rom) }
-    if b.hdma_go != 0 { if c.mode != ASLEEP { hdma_block(mut b, rom); return } }
+    if b.now >= b.next { sync_events(mut b) }
     if (c.mode | c.ei) != 0 || (c.ime != 0 && pending(b) != 0) { step_special(mut c, mut b, rom, limit); return }
-    let op = imm(mut c, mut b, rom)
+    let op = fetch(mut c, mut b, rom)
     exec(mut c, mut b, rom, op)
 }
 
@@ -208,10 +281,10 @@ fn step(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
 /// Run until vertical blank, or one frame's worth of time if the screen is off.
 @export("gb_frame") @overflow(wrap)
 pub fn frame(mut m: Machine, rom: [u8]) {
-    let limit = m.board.now + 70224
+    let limit = m.board.now + 140448
     m.board.frame_done = 0
     while m.board.now < limit && m.board.frame_done == 0 { step(mut m.cpu, mut m.board, rom, limit) }
-    ppu_sync(mut m.board, rom)
+    ppu_sync(mut m.board)
     apu_sync(mut m.board)
     cart_sync(mut m.board)
 }
@@ -219,7 +292,7 @@ pub fn frame(mut m: Machine, rom: [u8]) {
 /// Run until `LD B,B` or an illegal opcode (both used as end-of-test markers) or for `ticks`. Returns 1 if it was reached.
 @export("gb_run_test") @overflow(wrap)
 pub fn run_test(mut m: Machine, rom: [u8], ticks: u32) -> u32 {
-    let limit = m.board.now + ticks.to_u64()
+    let limit = m.board.now + ticks.to_u64() * 2
     while m.board.now < limit {
         if (peek(m.board, rom, m.cpu.pc) == 0x40 && m.cpu.mode == RUN) || m.cpu.mode == LOCKED { return 1 }
         step(mut m.cpu, mut m.board, rom, limit)
@@ -234,7 +307,7 @@ pub fn run_test(mut m: Machine, rom: [u8], ticks: u32) -> u32 {
 pub fn buttons(mut m: Machine, bits: u32, delay: u32) {
     if m.board.joy_t != NEVER { m.board.joy = m.board.joy_new }
     m.board.joy_new = bits.to_u8()
-    m.board.joy_t = m.board.now + delay.to_u64()
+    m.board.joy_t = m.board.now + delay.to_u64() * 2
     schedule(mut m.board)
 }
 
@@ -267,7 +340,7 @@ pub fn info(mut m: Machine, what: u32) -> u32 {
         9 => m.cpu.pc.to_u32()
         10 => m.board.color.to_u32()
         11 => m.board.cgb.to_u32()
-        12 => if m.board.step == 2 { 1 } else { 0 }
+        12 => if m.board.step == 4 { 1 } else { 0 }
         13 => if m.board.cart.battery != 0 { m.board.cart.ram_len } else { 0 }
         14 => { let d = m.board.cart.dirty.to_u32(); m.board.cart.dirty = 0; d }
         15 => m.board.ppu.frames

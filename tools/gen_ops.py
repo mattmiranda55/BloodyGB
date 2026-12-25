@@ -15,7 +15,7 @@ def arm(op):
             return f"let go = cond(c, {y-4}); jr({C}, go)"
         if z==1: return f"addhl(mut c, mut b, {p})" if q else f"let v = imm16({C}); set_rp(mut c, {p}, v)"
         if z==2: return (f"let at = ind(mut c, {p}); c.r[7] = b.read(rom, at)" if q else f"let at = ind(mut c, {p}); b.write(rom, at, c.r[7])")
-        if z==3: return f"let v = rp(c, {p}); set_rp(mut c, {p}, v {'-' if q else '+'} 1); b.idle()"
+        if z==3: return f"let v = rp(c, {p}); set_rp(mut c, {p}, v {'-' if q else '+'} 1); b.idle_at(v)"
         if z==4: return f"inc({C}, {y})"
         if z==5: return f"dec({C}, {y})"
         if z==6: return f"let v = imm({C}); put({C}, {y}, v)"

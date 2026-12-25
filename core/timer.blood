@@ -16,7 +16,7 @@ pub struct Timer {
 
 /// The 16-bit system counter, without wrapping. It counts CPU clocks, so double speed doubles it.
 @inline(always) @overflow(wrap)
-fn clock_at(b: Board, t: u64) -> u64 { (t - b.timer.zero) * (if b.step == 2 { 2 } else { 1 }) }
+fn clock_at(b: Board, t: u64) -> u64 { (t - b.timer.zero) >> (if b.step == 8 { 1 } else { 0 }) }
 @inline(always)
 fn clock(b: Board) -> u64 { clock_at(b, b.now) }
 
@@ -27,7 +27,7 @@ fn tima_signal(b: Board, tac: u8) -> bool { (tac & 4) != 0 && (clock(b) & (tima_
 @overflow(wrap)
 fn timer_sync(mut b: Board) {
     let per = tima_period(b.timer.tac)
-    let shift: u64 = if b.step == 2 { 1 } else { 0 }
+    let shift: u64 = if b.step == 8 { 1 } else { 0 }
     let to = clock(b)
     if (b.timer.tac & 4) != 0 {
         let left = to / per - b.timer.seen / per
@@ -39,20 +39,20 @@ fn timer_sync(mut b: Board) {
             let edge = (b.timer.seen / per + need) * per
             b.timer.seen = edge
             b.timer.tima = 0
-            overflow(mut b, b.timer.zero + (edge >> shift))
+            overflow(mut b, b.timer.zero + (edge << shift))
         }
     }
     b.timer.seen = to
     if b.timer.reload <= b.now { timer_reload(mut b) }
     timer_plan(mut b)
 }
-/// TIMA wrapped at time `at`: it reads 0 for one machine cycle, then takes TMA.
+/// TIMA wrapped at time `at`: it reads 0 for one machine cycle, then takes TMA and interrupts.
 @overflow(wrap)
 fn overflow(mut b: Board, at: u64) {
     b.timer.reload = at + b.step.to_u64()
-    raise(mut b, TIMER, at)
 }
 fn timer_reload(mut b: Board) {
+    b.iff = b.iff | TIMER
     b.timer.tima = b.timer.tma
     b.timer.reloaded = b.timer.reload
     b.timer.reload = NEVER
@@ -63,7 +63,7 @@ fn timer_plan(mut b: Board) {
     if (b.timer.tac & 4) != 0 && b.timer.reload == NEVER {
         let per = tima_period(b.timer.tac)
         let edge = (b.timer.seen / per + 256 - b.timer.tima.to_u64()) * per
-        b.timer.next = b.timer.zero + (if b.step == 2 { edge / 2 } else { edge })
+        b.timer.next = b.timer.zero + (if b.step == 8 { edge * 2 } else { edge })
     }
     schedule(mut b)
 }
@@ -77,8 +77,12 @@ fn tima_bump(mut b: Board) {
 fn write_div(mut b: Board) {
     timer_sync(mut b)
     apu_sync(mut b)
+    if b.now >= b.serial_t { serial_done(mut b) }
+    let left = serial_left(b)
+    let high = (b.now - b.timer.zero) % serial_half(b) >= serial_half(b) / 2
     if tima_signal(b, b.timer.tac) { tima_bump(mut b) }
     apu_div_reset(mut b)
+    serial_div_reset(mut b, left, high)
     b.timer.zero = b.now
     b.timer.seen = 0
     timer_plan(mut b)
@@ -90,7 +94,6 @@ fn write_tima(mut b: Board, v: u8) {
     if b.timer.reloaded != b.now { b.timer.tima = v }
     if b.timer.reload != NEVER {
         b.timer.reload = NEVER
-        b.iff = b.iff & (TIMER ^ 0xFF)
     }
     timer_plan(mut b)
 }

@@ -99,8 +99,8 @@ fn ch_run(mut a: Apu, i: u64, n0: u32) {
 
 @inline(never) @overflow(wrap)
 fn apu_sync(mut b: Board) {
-    while b.apu.t < b.now {
-        let to = min64(b.now, min64(b.apu.seq_t, b.apu.sample_t))
+    while b.apu.t < half(b.now) {
+        let to = min64(half(b.now), min64(b.apu.seq_t, b.apu.sample_t))
         let n = (to - b.apu.t).to_u32()
         if b.apu.power != 0 {
             ch_run(mut b.apu, 0, n)
@@ -199,8 +199,8 @@ fn sweep_clock(mut a: Apu) {
 /// The divider was zeroed: that can clock the sequencer early.
 @overflow(wrap)
 fn apu_div_reset(mut b: Board) {
-    if b.apu.seq_t - b.now <= 4096 && b.apu.power != 0 { apu_seq(mut b.apu) }
-    b.apu.seq_t = b.now + 8192
+    if b.apu.seq_t - half(b.now) <= 4096 && b.apu.power != 0 { apu_seq(mut b.apu) }
+    b.apu.seq_t = half(b.now) + 8192
 }
 
 @overflow(wrap)
@@ -246,7 +246,7 @@ fn apu_power(mut b: Board, on: bool) {
         for i in 0..4u64 { b.apu.ch[i].pos = 0; b.apu.ch[i].t = 8 }
         b.apu.wave_byte = 0
         // Switching on while the divider bit is high skips the first step.
-        if b.apu.seq_t - b.now <= 4096 { b.apu.seq = 1 }
+        if b.apu.seq_t - half(b.now) <= 4096 { b.apu.seq = 1 }
         return
     }
     b.apu.power = 0
@@ -263,7 +263,7 @@ fn apu_power(mut b: Board, on: bool) {
 @overflow(wrap)
 fn wave_index(b: Board, at: u16) -> u64 {
     if b.apu.ch[2].on == 0 { return (at & 15).to_u64() }
-    if b.cgb == 0 && b.now - b.apu.wave_t >= 2 { return 16 }
+    if b.cgb == 0 && half(b.now) - b.apu.wave_t >= 2 { return 16 }
     (b.apu.ch[2].pos >> 1).to_u64()
 }
 

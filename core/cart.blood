@@ -139,8 +139,8 @@ fn cart_ram_write(mut b: Board, at: u16, v: u8) {
 @overflow(wrap)
 fn cart_sync(mut b: Board) {
     if b.cart.has_rtc == 0 { return }
-    let gone = b.now - b.cart.rtc_t
-    b.cart.rtc_t = b.now
+    let gone = half(b.now) - b.cart.rtc_t
+    b.cart.rtc_t = half(b.now)
     if (b.cart.rtc[4] & 0x40) != 0 { return }
     let ticks = b.cart.rtc_ticks.to_u64() + gone
     while ticks >= 4194304 { ticks = ticks - 4194304; rtc_second(mut b.cart) }

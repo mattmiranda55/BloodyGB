@@ -7,6 +7,8 @@ pub trait Bus {
     fn read(mut b: Self, rom: [u8], at: u16) -> u8
     fn write(mut b: Self, rom: [u8], at: u16, v: u8)
     fn idle(mut b: Self)
+    /// An idle cycle with this 16-bit register on the address bus.
+    fn idle_at(mut b: Self, at: u16)
 }
 
 /// `Cpu.mode`: how the next step starts.
@@ -16,10 +18,11 @@ const STOPPING: u8 = 2
 const ASLEEP: u8 = 3
 const HALT_BUG: u8 = 4
 const LOCKED: u8 = 5
+const STOPPED: u8 = 6
 
 /// `r` is in opcode order: B C D E H L F A. Opcodes use slot 6 for (HL), so F lives there.
 @repr(C)
-pub struct Cpu { r: [u8; 8], sp: u16, pc: u16, ime: u8, ei: u8, mode: u8, ei_before: u8 }
+pub struct Cpu { r: [u8; 8], sp: u16, pc: u16, ime: u8, ei: u8, mode: u8 }
 
 @inline(always) @overflow(wrap)
 fn pair(c: Cpu, i: u64) -> u16 { (c.r[i].to_u16() << 8) | c.r[i + 1].to_u16() }
@@ -167,7 +170,7 @@ fn jp<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], go: bool) {
 }
 @inline(always) @overflow(wrap)
 fn push<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], hi: u8, lo: u8) {
-    b.idle()
+    b.idle_at(c.sp)
     c.sp = c.sp - 1
     b.write(rom, c.sp, hi)
     c.sp = c.sp - 1

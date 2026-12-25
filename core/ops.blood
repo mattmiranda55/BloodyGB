@@ -7,7 +7,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x00 => {  }
         0x01 => { let v = imm16(mut c, mut b, rom); set_rp(mut c, 0, v) }
         0x02 => { let at = ind(mut c, 0); b.write(rom, at, c.r[7]) }
-        0x03 => { let v = rp(c, 0); set_rp(mut c, 0, v + 1); b.idle() }
+        0x03 => { let v = rp(c, 0); set_rp(mut c, 0, v + 1); b.idle_at(v) }
         0x04 => { inc(mut c, mut b, rom, 0) }
         0x05 => { dec(mut c, mut b, rom, 0) }
         0x06 => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 0, v) }
@@ -15,7 +15,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x08 => { ldsp(mut c, mut b, rom) }
         0x09 => { addhl(mut c, mut b, 0) }
         0x0A => { let at = ind(mut c, 0); c.r[7] = b.read(rom, at) }
-        0x0B => { let v = rp(c, 0); set_rp(mut c, 0, v - 1); b.idle() }
+        0x0B => { let v = rp(c, 0); set_rp(mut c, 0, v - 1); b.idle_at(v) }
         0x0C => { inc(mut c, mut b, rom, 1) }
         0x0D => { dec(mut c, mut b, rom, 1) }
         0x0E => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 1, v) }
@@ -23,7 +23,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x10 => { c.mode = STOPPING }
         0x11 => { let v = imm16(mut c, mut b, rom); set_rp(mut c, 1, v) }
         0x12 => { let at = ind(mut c, 1); b.write(rom, at, c.r[7]) }
-        0x13 => { let v = rp(c, 1); set_rp(mut c, 1, v + 1); b.idle() }
+        0x13 => { let v = rp(c, 1); set_rp(mut c, 1, v + 1); b.idle_at(v) }
         0x14 => { inc(mut c, mut b, rom, 2) }
         0x15 => { dec(mut c, mut b, rom, 2) }
         0x16 => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 2, v) }
@@ -31,7 +31,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x18 => { jr(mut c, mut b, rom, true) }
         0x19 => { addhl(mut c, mut b, 1) }
         0x1A => { let at = ind(mut c, 1); c.r[7] = b.read(rom, at) }
-        0x1B => { let v = rp(c, 1); set_rp(mut c, 1, v - 1); b.idle() }
+        0x1B => { let v = rp(c, 1); set_rp(mut c, 1, v - 1); b.idle_at(v) }
         0x1C => { inc(mut c, mut b, rom, 3) }
         0x1D => { dec(mut c, mut b, rom, 3) }
         0x1E => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 3, v) }
@@ -39,7 +39,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x20 => { let go = cond(c, 0); jr(mut c, mut b, rom, go) }
         0x21 => { let v = imm16(mut c, mut b, rom); set_rp(mut c, 2, v) }
         0x22 => { let at = ind(mut c, 2); b.write(rom, at, c.r[7]) }
-        0x23 => { let v = rp(c, 2); set_rp(mut c, 2, v + 1); b.idle() }
+        0x23 => { let v = rp(c, 2); set_rp(mut c, 2, v + 1); b.idle_at(v) }
         0x24 => { inc(mut c, mut b, rom, 4) }
         0x25 => { dec(mut c, mut b, rom, 4) }
         0x26 => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 4, v) }
@@ -47,7 +47,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x28 => { let go = cond(c, 1); jr(mut c, mut b, rom, go) }
         0x29 => { addhl(mut c, mut b, 2) }
         0x2A => { let at = ind(mut c, 2); c.r[7] = b.read(rom, at) }
-        0x2B => { let v = rp(c, 2); set_rp(mut c, 2, v - 1); b.idle() }
+        0x2B => { let v = rp(c, 2); set_rp(mut c, 2, v - 1); b.idle_at(v) }
         0x2C => { inc(mut c, mut b, rom, 5) }
         0x2D => { dec(mut c, mut b, rom, 5) }
         0x2E => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 5, v) }
@@ -55,7 +55,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x30 => { let go = cond(c, 2); jr(mut c, mut b, rom, go) }
         0x31 => { let v = imm16(mut c, mut b, rom); set_rp(mut c, 3, v) }
         0x32 => { let at = ind(mut c, 3); b.write(rom, at, c.r[7]) }
-        0x33 => { let v = rp(c, 3); set_rp(mut c, 3, v + 1); b.idle() }
+        0x33 => { let v = rp(c, 3); set_rp(mut c, 3, v + 1); b.idle_at(v) }
         0x34 => { inc(mut c, mut b, rom, 6) }
         0x35 => { dec(mut c, mut b, rom, 6) }
         0x36 => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 6, v) }
@@ -63,7 +63,7 @@ pub fn exec<B: Bus>(mut c: Cpu, mut b: B, rom: [u8], op: u8) {
         0x38 => { let go = cond(c, 3); jr(mut c, mut b, rom, go) }
         0x39 => { addhl(mut c, mut b, 3) }
         0x3A => { let at = ind(mut c, 3); c.r[7] = b.read(rom, at) }
-        0x3B => { let v = rp(c, 3); set_rp(mut c, 3, v - 1); b.idle() }
+        0x3B => { let v = rp(c, 3); set_rp(mut c, 3, v - 1); b.idle_at(v) }
         0x3C => { inc(mut c, mut b, rom, 7) }
         0x3D => { dec(mut c, mut b, rom, 7) }
         0x3E => { let v = imm(mut c, mut b, rom); put(mut c, mut b, rom, 7, v) }
