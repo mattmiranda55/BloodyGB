@@ -31,6 +31,7 @@ fn sooner(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 /// Bring the hardware up to date, take an interrupt if one is due, and set the next stop.
 @inline(never) @overflow(wrap)
 fn service(mut c: Cpu, mut b: Board) {
+    c.spin_pc = 1
     while b.now >= b.vip.disp_t || b.now >= b.vip.draw_t {
         if b.vip.disp_t <= b.vip.draw_t { display_step(mut b) } else { draw_step(mut b) }
     }

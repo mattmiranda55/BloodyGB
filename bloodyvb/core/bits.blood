@@ -14,6 +14,7 @@ fn src_word(mut c: Cpu, mut b: Board, rom: [u16], at: u32) -> u32 {
 
 @inline(never) @overflow(wrap)
 fn bits(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
+    c.spin_pc = 1
     if op > 15 || (op > 3 && op < 8) { b.now = b.now + 1; illegal(mut c, mut b, 2); return }
     c.r[30] = c.r[30] & 0xFFFFFFFC
     c.r[27] = c.r[27] & 31

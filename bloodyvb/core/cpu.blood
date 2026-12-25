@@ -40,6 +40,9 @@ pub struct Cpu {
     bs_at: u32, bs_word: u32, bs_have: u32,
     /// When the last load, slow instruction and store ended: neighbours overlap in the pipeline.
     ld_t: u64, slow_t: u64, st_t: u64,
+    /// Watching for waiting loops: where the last backward jump went, how many times running, and
+    /// the registers and time then.
+    spin_pc: u32, spin_n: u32, spin_f: u32, spin_t: u64, spin_r: [u32; 32],
 }
 
 @inline(always) @overflow(wrap)
@@ -130,6 +133,7 @@ fn fetch(mut c: Cpu, mut b: Board, rom: [u16]) -> u32 {
 /// `ret` is where the handler will return to.
 @inline(never) @overflow(wrap)
 fn raise(mut c: Cpu, mut b: Board, code: u32, handler: u32, ret: u32) {
+    c.spin_pc = 1
     if (c.sys & NP) != 0 {
         write32(mut b, 0, 0xFFFF0000 | code)
         write32(mut b, 4, psw(c))
@@ -170,6 +174,7 @@ fn store_time(mut c: Cpu, mut b: Board, again: u64) {
 
 @inline(never) @overflow(wrap)
 fn ldsr(mut c: Cpu, mut b: Board, rom: [u16], i: u32, v: u32) {
+    c.spin_pc = 1
     match i {
         0 => { c.eipc = v & 0xFFFFFFFE }
         1 => { c.eipsw = v & PSW_BITS }
@@ -309,7 +314,14 @@ fn exec(mut c: Cpu, mut b: Board, rom: [u16], i: u32) {
         0x1E => { c.sys = c.sys | ID; b.now = b.now + 12 }
         0x1F => { bits(mut c, mut b, rom, s) }
         0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 => {
-            if cond(c.f, (i >> 9) & 15) { c.pc = c.pc - 2 + (sar(i << 23, 23) & 0xFFFFFFFE); b.now = b.now + 3 } else { b.now = b.now + 1 }
+            if cond(c.f, (i >> 9) & 15) {
+                c.pc = c.pc - 2 + (sar(i << 23, 23) & 0xFFFFFFFE)
+                b.now = b.now + 3
+                if (i & 0x100) != 0 {
+                    if c.pc != c.spin_pc { c.spin_pc = c.pc; c.spin_n = 0 }
+                    else { c.spin_n = c.spin_n + 1; if (c.spin_n & 14) == 14 { spin(mut c, mut b) } }
+                }
+            } else { b.now = b.now + 1 }
         }
         0x28 => { let v = get(c, s) + sx16(fetch(mut c, mut b, rom)); set(mut c, d, v); b.now = b.now + 1 }
         0x29 => { let v = sx16(fetch(mut c, mut b, rom)); let r = add(mut c, get(c, s), v); set(mut c, d, r); b.now = b.now + 1 }
@@ -332,12 +344,31 @@ fn exec(mut c: Cpu, mut b: Board, rom: [u16], i: u32) {
             let v = read32(mut b, rom, at)
             let r = sub(mut c, get(c, d), v)
             write32(mut b, at, if r == 0 { c.r[30] } else { v })
+            c.spin_pc = 1
             set(mut c, d, v)
             slow(mut c, mut b, 26)
         }
         0x3E => { extended(mut c, mut b, rom, d, s) }
         _ => { b.now = b.now + 1; illegal(mut c, mut b, 2) }
     }
+}
+/// Twice in every 16 rounds of a loop. If a whole round changed no register, stored nothing and read
+/// nothing that runs by itself, every round until the next hardware event is the same: skip them.
+@inline(never) @overflow(wrap)
+fn spin(mut c: Cpu, mut b: Board) {
+    if (c.spin_n & 1) == 0 {
+        c.spin_f = c.f
+        c.spin_t = b.now
+        c.spin_r = c.r
+        return
+    }
+    if c.f != c.spin_f || (c.st_t >= c.spin_t && c.st_t != NEVER) || b.live_t >= c.spin_t || b.next <= b.now { return }
+    for k in 1..32u64 { if c.r[k] != c.spin_r[k] { return } }
+    let round = b.now - c.spin_t
+    let skip = (b.next - 1 - b.now) / round * round
+    b.now = b.now + skip
+    if c.ld_t != NEVER { c.ld_t = c.ld_t + skip }
+    if c.slow_t != NEVER { c.slow_t = c.slow_t + skip }
 }
 @inline(always) @overflow(wrap)
 fn ea(mut c: Cpu, mut b: Board, rom: [u16], s: u32) -> u32 { get(c, s) + sx16(fetch(mut c, mut b, rom)) }

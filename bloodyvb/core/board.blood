@@ -11,6 +11,8 @@ const IRQ_VIP: u32 = 16
 pub struct Board {
     /// CPU cycles since power-on, and when the main loop must stop to look at the hardware.
     now: u64, next: u64,
+    /// Last read of something that changes by itself between hardware events.
+    live_t: u64,
     irq: u32,
     frames: u32, frame_done: u32,
     wcr: u32,
@@ -92,7 +94,11 @@ fn read_far(mut b: Board, rom: [u16], at: u32) -> u32 {
         0 => {
             let a = at & 0x7FFFE
             if a < 0x40000 || a >= 0x78000 { return b.vram[vram_at(a)].to_u32() }
-            if a >= 0x5E000 && a < 0x60000 { return vip_read(b, a) }
+            if a >= 0x5E000 && a < 0x60000 {
+                let v = vip_read(b, a)
+                if (a & 0xFE) == 0x40 && (v & 0x8000) != 0 { b.live_t = b.now }
+                return v
+            }
             0
         }
         6 => sram16(b, at)
@@ -159,6 +165,7 @@ fn write_far(mut b: Board, at: u32, v: u32, size: u32) {
 
 @overflow(wrap)
 fn read_port(mut b: Board, at: u32) -> u32 {
+    if (at & 0x3F) >= 0x18 && (at & 0x3F) < 0x24 { b.live_t = b.now }
     match at & 0x3C {
         0x00 => b.ccr | 0x6D
         0x04 => b.ccsr | 0x60
