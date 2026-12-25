@@ -1,0 +1,164 @@
+/// Cartridge mappers: none, MBC1 (and multicarts), MBC2, MBC3 with clock, MBC5.
+namespace bloodygb
+
+@repr(C)
+pub struct Cart {
+    /// Byte offsets of the banks at 0000 and 4000.
+    rom0: u32, romx: u32,
+    rom_mask: u32, ram_len: u32,
+    kind: u8, multi: u8, battery: u8, has_rtc: u8,
+    ram_on: u8, lo: u8, hi: u8, mode: u8,
+    rumble: u8, ram_bank: u8, rtc_latch: u8,
+    /// Clock: seconds, minutes, hours, day low, day high/halt/carry.
+    rtc: [u8; 5], rtc_shown: [u8; 5],
+    rtc_ticks: u32, rtc_t: u64,
+    /// Set when battery RAM changes, so the host knows to save it.
+    dirty: u8,
+}
+
+fn cart_init(mut b: Board, rom: [u8]) {
+    let t = if rom.len() > 0x149 { rom[0x147] } else { 0 }
+    b.cart.kind = match t {
+        1 | 2 | 3 => 1
+        5 | 6 => 2
+        0x0F | 0x10 | 0x11 | 0x12 | 0x13 => 3
+        0x19 | 0x1A | 0x1B | 0x1C | 0x1D | 0x1E => 5
+        _ => 0
+    }
+    b.cart.battery = match t { 3 | 6 | 9 | 0x0F | 0x10 | 0x13 | 0x1B | 0x1E => 1, _ => 0 }
+    b.cart.has_rtc = if t == 0x0F || t == 0x10 { 1 } else { 0 }
+    b.cart.rumble = if t >= 0x1C && t <= 0x1E { 1 } else { 0 }
+    let banks: u32 = 2
+    while banks.to_u64() * 0x4000 < rom.len() && banks < 512 { banks = banks * 2 }
+    b.cart.rom_mask = banks - 1
+    b.cart.ram_len = match if rom.len() > 0x149 { rom[0x149] } else { 0 } { 1 => 0x800, 2 => 0x2000, 3 => 0x8000, 4 => 0x20000, 5 => 0x10000, _ => 0 }
+    if b.cart.kind == 2 { b.cart.ram_len = 512 }
+    if b.cart.kind == 1 && banks == 64 && rom.len() >= 0x100000 {
+        // Multicarts repeat the header logo in every 256 KB game.
+        let same = true
+        for i in 0x104..0x134u64 { if rom[i] != rom[0x40000 + i] { same = false } }
+        if same { b.cart.multi = 1 }
+    }
+    b.cart.lo = 1
+    cart_map(mut b)
+}
+
+@overflow(wrap)
+fn cart_map(mut b: Board) {
+    let lo = b.cart.lo.to_u32()
+    let hi = b.cart.hi.to_u32()
+    let (z, x): (u32, u32) = match b.cart.kind {
+        1 => {
+            let sh: u32 = if b.cart.multi != 0 { 4 } else { 5 }
+            let low = if b.cart.multi != 0 { lo & 15 } else { lo }
+            (if b.cart.mode != 0 { hi << sh } else { 0 }, (hi << sh) | low)
+        }
+        5 => (0, (hi << 8) | lo)
+        _ => (0, lo)
+    }
+    b.cart.rom0 = (z & b.cart.rom_mask) * 0x4000
+    b.cart.romx = (x & b.cart.rom_mask) * 0x4000
+    if b.cart.kind == 1 { b.cart.ram_bank = if b.cart.mode != 0 { b.cart.hi } else { 0 } }
+}
+
+@overflow(wrap)
+fn cart_write(mut b: Board, _rom: [u8], at: u16, v: u8) {
+    match b.cart.kind {
+        1 => {
+            match at >> 13 {
+                0 => { b.cart.ram_on = if (v & 15) == 10 { 1 } else { 0 } }
+                1 => { b.cart.lo = if (v & 31) == 0 { 1 } else { v & 31 } }
+                2 => { b.cart.hi = v & 3 }
+                _ => { b.cart.mode = v & 1 }
+            }
+        }
+        2 => {
+            if at < 0x4000 {
+                if (at & 0x100) == 0 { b.cart.ram_on = if (v & 15) == 10 { 1 } else { 0 } }
+                else { b.cart.lo = if (v & 15) == 0 { 1 } else { v & 15 } }
+            }
+        }
+        3 => {
+            match at >> 13 {
+                0 => { b.cart.ram_on = if (v & 15) == 10 { 1 } else { 0 } }
+                1 => { b.cart.lo = if v == 0 { 1 } else { v } }
+                2 => { b.cart.ram_bank = v & 15 }
+                _ => {
+                    if b.cart.rtc_latch == 0 && v == 1 { cart_sync(mut b); for i in 0..5u64 { b.cart.rtc_shown[i] = b.cart.rtc[i] } }
+                    b.cart.rtc_latch = v
+                }
+            }
+        }
+        5 => {
+            match at >> 12 {
+                0 | 1 => { b.cart.ram_on = if v == 10 { 1 } else { 0 } }
+                2 => { b.cart.lo = v }
+                3 => { b.cart.hi = v & 1 }
+                4 | 5 => { b.cart.ram_bank = if b.cart.rumble != 0 { v & 7 } else { v & 15 } }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    cart_map(mut b)
+}
+
+@overflow(wrap)
+fn ram_index(k: Cart, at: u16) -> u64 {
+    ((at & 0x1FFF).to_u64() + k.ram_bank.to_u64() * 0x2000) & (k.ram_len.to_u64() - 1)
+}
+@overflow(wrap)
+fn cart_ram_read(b: Board, at: u16) -> u8 {
+    if b.cart.kind != 0 && b.cart.ram_on == 0 { return 0xFF }
+    if b.cart.kind == 3 && b.cart.ram_bank >= 8 {
+        return if b.cart.has_rtc != 0 && b.cart.ram_bank < 13 { b.cart.rtc_shown[(b.cart.ram_bank - 8).to_u64()] } else { 0xFF }
+    }
+    if b.cart.ram_len == 0 { return 0xFF }
+    let v = b.xram[ram_index(b.cart, at)]
+    if b.cart.kind == 2 { v | 0xF0 } else { v }
+}
+@overflow(wrap)
+fn cart_ram_write(mut b: Board, at: u16, v: u8) {
+    if b.cart.kind != 0 && b.cart.ram_on == 0 { return }
+    if b.cart.kind == 3 && b.cart.ram_bank >= 8 {
+        if b.cart.has_rtc == 0 || b.cart.ram_bank > 12 { return }
+        let i = (b.cart.ram_bank - 8).to_u64()
+        let kept = match i { 0 | 1 => v & 63, 2 => v & 31, 4 => v & 0xC1, _ => v }
+        b.cart.rtc[i] = kept
+        b.cart.rtc_shown[i] = kept
+        if i == 0 { b.cart.rtc_ticks = 0 }
+        b.cart.dirty = 1
+        return
+    }
+    if b.cart.ram_len == 0 { return }
+    b.xram[ram_index(b.cart, at)] = v
+    b.cart.dirty = 1
+}
+
+/// Bring the MBC3 clock up to date. It runs on emulated time.
+@overflow(wrap)
+fn cart_sync(mut b: Board) {
+    if b.cart.has_rtc == 0 { return }
+    let gone = b.now - b.cart.rtc_t
+    b.cart.rtc_t = b.now
+    if (b.cart.rtc[4] & 0x40) != 0 { return }
+    let ticks = b.cart.rtc_ticks.to_u64() + gone
+    while ticks >= 4194304 { ticks = ticks - 4194304; rtc_second(mut b.cart) }
+    b.cart.rtc_ticks = ticks.to_u32()
+}
+/// Out-of-range values keep counting and wrap at the register width without carrying.
+@overflow(wrap)
+fn rtc_second(mut k: Cart) {
+    k.rtc[0] = (k.rtc[0] + 1) & 63
+    if k.rtc[0] != 60 { return }
+    k.rtc[0] = 0
+    k.rtc[1] = (k.rtc[1] + 1) & 63
+    if k.rtc[1] != 60 { return }
+    k.rtc[1] = 0
+    k.rtc[2] = (k.rtc[2] + 1) & 31
+    if k.rtc[2] != 24 { return }
+    k.rtc[2] = 0
+    k.rtc[3] = k.rtc[3] + 1
+    if k.rtc[3] != 0 { return }
+    if (k.rtc[4] & 1) != 0 { k.rtc[4] = (k.rtc[4] & 0xFE) | 0x80 } else { k.rtc[4] = k.rtc[4] | 1 }
+}

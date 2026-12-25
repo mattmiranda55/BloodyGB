@@ -1,0 +1,317 @@
+/// Reset, the main loop, and the functions the host calls.
+namespace bloodygb
+
+@repr(C)
+pub struct Machine { cpu: Cpu, board: Board }
+
+@overflow(wrap)
+fn reset(mut m: Machine, rom: [u8], model: u32) {
+    let wants_color = rom.len() > 0x143 && (rom[0x143] & 0x80) != 0
+    // Model 0 picks from the cartridge, 1 forces DMG, 2 forces colour hardware.
+    let cgb = model == 2 || (model == 0 && wants_color)
+    m.board.cgb = if cgb { 1 } else { 0 }
+    m.board.color = if cgb && wants_color { 1 } else { 0 }
+    m.board.step = 4
+    m.board.now = 0x100000
+    m.board.late_t = NEVER
+    m.board.wbank = 1
+    m.board.serial_t = NEVER
+    m.board.joy_t = NEVER
+    m.board.joy_sel = if cgb { 0x30 } else { 0 }
+    m.board.hdma_len = 0xFF
+    m.board.dma_reg = if cgb { 0 } else { 0xFF }
+    m.board.timer.reload = NEVER
+    m.board.timer.reloaded = NEVER
+    m.board.timer.zero = m.board.now - (if cgb { 0x1EA0 } else { 0xABCC })
+    m.board.timer.seen = clock(m.board)
+    cart_init(mut m.board, rom)
+    m.board.cart.rtc_t = m.board.now
+
+    let sum = if rom.len() > 0x14D { rom[0x14D] } else { 1 }
+    let r: [u8; 8] = if cgb && wants_color { [0, 0, 0xFF, 0x56, 0, 0x0D, 0x80, 0x11] }
+        else if cgb { [0, 0, 0, 0x08, 0, 0x7C, 0x80, 0x11] }
+        else { [0, 0x13, 0, 0xD8, 1, 0x4D, if sum == 0 { 0x80 } else { 0xB0 }, 1] }
+    m.cpu.r = r
+    m.cpu.sp = 0xFFFE
+    m.cpu.pc = 0x0100
+
+    // Palettes the colour boot ROM gives old games by default, then white for colour games.
+    let old: [u16; 12] = [0x7FFF, 0x1BEF, 0x6180, 0, 0x7FFF, 0x421F, 0x1CF2, 0, 0x7FFF, 0x421F, 0x1CF2, 0]
+    for i in 0..64u64 {
+        let c: u16 = if m.board.color == 0 && i < 4 { old[i] } else if m.board.color == 0 && i >= 32 && i < 40 { old[i - 28] } else { 0x7FFF }
+        m.board.ppu.cram[i * 2] = c.to_u8()
+        m.board.ppu.cram[i * 2 + 1] = (c >> 8).to_u8()
+        m.board.ppu.lut[i] = c
+    }
+    boot_logo(mut m.board, rom)
+
+    let t = m.board.now
+    m.board.apu.t = t
+    m.board.apu.seq_t = t + 8192 - clock(m.board) % 8192
+    m.board.apu.sample_len = 87
+    m.board.apu.sample_t = t + 87
+    let wave: [u8; 16] = if cgb { [0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF] }
+        else { [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA] }
+    m.board.apu.wave = wave
+    apu_write(mut m.board, 0xFF26, 0x80)
+    apu_write(mut m.board, 0xFF11, 0x80)
+    apu_write(mut m.board, 0xFF12, 0xF3)
+    apu_write(mut m.board, 0xFF14, 0x87)
+    apu_write(mut m.board, 0xFF24, 0x77)
+    apu_write(mut m.board, 0xFF25, 0xF3)
+    // The boot chime has faded by now, though its channel still reads as on.
+    m.board.apu.ch[0].vol = 0
+    ch_out(mut m.board.apu, 0)
+
+    m.board.ppu.pal[0] = 0xFC
+    m.board.ppu.pal[1] = 0xFF
+    m.board.ppu.pal[2] = 0xFF
+    if m.board.color == 0 { for i in 0..3u64 { pal_update(mut m.board, i) } }
+    m.board.ppu.next = NEVER
+    lcdc_write(mut m.board, 0x91)
+    m.board.ppu.blank = 0
+    boot_ppu(mut m.board)
+    m.board.iff = 1
+    timer_plan(mut m.board)
+}
+
+/// Where the screen is when the boot ROM hands over: the end of the last line, with LY already 0.
+@overflow(wrap)
+fn boot_ppu(mut b: Board) {
+    b.ppu.state = S_LAST_END
+    b.ppu.line = 153
+    b.ppu.ly = 0
+    b.ppu.mode = 1
+    b.ppu.irq_mode = 1
+    b.ppu.lyc_now = 1
+    b.ppu.lyc_shown = 1
+    b.ppu.left = if b.cgb != 0 { 288 } else { 52 }
+    b.ppu.line_t = b.now - (LINE - b.ppu.left).to_u64()
+    b.ppu.next = b.now + b.ppu.left.to_u64()
+}
+
+/// The boot ROM leaves the header logo in video memory, and some games show it.
+@overflow(wrap)
+fn boot_logo(mut b: Board, rom: [u8]) {
+    if b.color != 0 || rom.len() < 0x134 { return }
+    let at: u64 = 16
+    for i in 0x104..0x134u64 {
+        for half in 0..2u8 {
+            let n = if half == 0 { rom[i] >> 4 } else { rom[i] & 15 }
+            let v: u8 = 0
+            for k in 0..4u8 { if ((n >> k) & 1) != 0 { v = v | (3u8 << (k * 2)) } }
+            b.vram[at] = v
+            b.vram[at + 2] = v
+            at = at + 4
+        }
+    }
+    let reg: [u8; 8] = [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C]
+    for i in 0..8u64 { b.vram[0x190 + i * 2] = reg[i] }
+    for i in 0..12u64 { b.vram[0x1904 + i] = (i + 1).to_u8(); b.vram[0x1924 + i] = (i + 13).to_u8() }
+    b.vram[0x1910] = 0x19
+}
+
+@inline(always)
+fn pending(b: Board) -> u8 { b.ie & b.iff & 0x1F }
+
+/// Call the handler for the highest-priority interrupt: 5 machine cycles.
+@inline(never) @overflow(wrap)
+fn interrupt(mut c: Cpu, mut b: Board, rom: [u8]) {
+    c.ime = 0
+    b.idle()
+    b.idle()
+    c.sp = c.sp - 1
+    b.write(rom, c.sp, (c.pc >> 8).to_u8())
+    // Pushing the high byte can overwrite IE and change, or cancel, what gets called.
+    let ie = b.ie
+    c.sp = c.sp - 1
+    b.write(rom, c.sp, c.pc.to_u8())
+    if b.now >= b.next { sync_events(mut b, rom) }
+    let want = ie & b.iff & 0x1F
+    b.idle()
+    if want == 0 { c.pc = 0; return }
+    let bit = want & (0 - want)
+    b.iff = b.iff & (bit ^ 0xFF)
+    c.pc = match bit { 1 => 0x40, 2 => 0x48, 4 => 0x50, 8 => 0x58, _ => 0x60 }
+}
+
+/// STOP. With a speed switch armed it changes speed; otherwise it waits for a button.
+@overflow(wrap)
+fn stop(mut c: Cpu, mut b: Board, rom: [u8]) {
+    if b.speed_armed != 0 {
+        c.pc = c.pc + 1
+        write_div(mut b)
+        ppu_sync(mut b, rom)
+        b.speed_armed = 0
+        b.step = if b.step == 4 { 2 } else { 4 }
+        c.mode = RUN
+        // The CPU pauses while the clock settles; the divider stays at zero.
+        b.now = b.now + 0x20000 / 2 + 4
+        b.timer.zero = b.now
+        b.timer.seen = 0
+        apu_sync(mut b)
+        b.apu.seq_t = b.now + 8192
+        timer_plan(mut b)
+        return
+    }
+    if joy_lines(b) != 15 { c.pc = c.pc + 1; c.mode = RUN; return }
+    skip(mut b, NEVER)
+}
+
+/// Nothing to do until the next event: jump there on the machine-cycle grid.
+@overflow(wrap)
+fn skip(mut b: Board, limit: u64) {
+    let s = b.step.to_u64()
+    let to = min64(b.next, min64(limit, b.now + 70224))
+    b.now = b.now + (if to > b.now + s { (to - b.now + s - 1) / s * s } else { s })
+}
+
+@inline(never) @overflow(wrap)
+fn step_special(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
+    if c.mode == HALT_NEW {
+        if pending(b) != 0 {
+            if c.ime != 0 { c.mode = RUN; if c.ei_before != 0 { c.pc = c.pc - 1 } } else { c.mode = HALT_BUG }
+        } else { c.mode = ASLEEP }
+    }
+    if c.mode == ASLEEP {
+        if pending(b) == 0 { skip(mut b, limit); return }
+        // Screen interrupts land mid-cycle, early enough for HALT to notice; the timer's does not.
+        if c.ime != 0 && (pending(b) & 3) == 0 { b.idle() }
+        c.mode = RUN
+    }
+    if c.mode == STOPPING { stop(mut c, mut b, rom); return }
+    if c.mode == LOCKED { skip(mut b, limit); return }
+    if c.ime != 0 && pending(b) != 0 { interrupt(mut c, mut b, rom); return }
+    let ei = c.ei
+    c.ei_before = ei
+    if ei != 0 { c.ime = 1; c.ei = 0 }
+    let op = imm(mut c, mut b, rom)
+    if c.mode == HALT_BUG { c.pc = c.pc - 1; c.mode = RUN }
+    exec(mut c, mut b, rom, op)
+}
+
+@inline(always)
+fn step(mut c: Cpu, mut b: Board, rom: [u8], limit: u64) {
+    if b.now >= b.next { sync_events(mut b, rom) }
+    if b.hdma_go != 0 { if c.mode != ASLEEP { hdma_block(mut b, rom); return } }
+    if (c.mode | c.ei) != 0 || (c.ime != 0 && pending(b) != 0) { step_special(mut c, mut b, rom, limit); return }
+    let op = imm(mut c, mut b, rom)
+    exec(mut c, mut b, rom, op)
+}
+
+// ---- Host interface. The host owns one zeroed block of `gb_size` bytes.
+
+@export("gb_size") pub fn size() -> u32 { std.mem.size_of<Machine>().to_u32() }
+
+@export("gb_reset") pub fn host_reset(mut m: Machine, rom: [u8], model: u32) { reset(mut m, rom, model) }
+
+/// Run until vertical blank, or one frame's worth of time if the screen is off.
+@export("gb_frame") @overflow(wrap)
+pub fn frame(mut m: Machine, rom: [u8]) {
+    let limit = m.board.now + 70224
+    m.board.frame_done = 0
+    while m.board.now < limit && m.board.frame_done == 0 { step(mut m.cpu, mut m.board, rom, limit) }
+    ppu_sync(mut m.board, rom)
+    apu_sync(mut m.board)
+    cart_sync(mut m.board)
+}
+
+/// Run until `LD B,B` or an illegal opcode (both used as end-of-test markers) or for `ticks`. Returns 1 if it was reached.
+@export("gb_run_test") @overflow(wrap)
+pub fn run_test(mut m: Machine, rom: [u8], ticks: u32) -> u32 {
+    let limit = m.board.now + ticks.to_u64()
+    while m.board.now < limit {
+        if (peek(m.board, rom, m.cpu.pc) == 0x40 && m.cpu.mode == RUN) || m.cpu.mode == LOCKED { return 1 }
+        step(mut m.cpu, mut m.board, rom, limit)
+        m.board.apu.n = 0
+    }
+    0
+}
+
+/// Buttons, 1 = pressed. Bits: right left up down A B select start. They change `delay` ticks from
+/// now: hosts poll once a frame, but some games draw randomness from when in the frame you press.
+@export("gb_buttons") @overflow(wrap)
+pub fn buttons(mut m: Machine, bits: u32, delay: u32) {
+    if m.board.joy_t != NEVER { m.board.joy = m.board.joy_new }
+    m.board.joy_new = bits.to_u8()
+    m.board.joy_t = m.board.now + delay.to_u64()
+    schedule(mut m.board)
+}
+
+/// Copy the picture as RGBA through a host table: 12 entries on DMG, 32768 in colour.
+@export("gb_pixels") pub fn pixels(m: Machine, table: [u32], mut out: [u32]) -> u32 {
+    if out.len() < 23040 || table.len() < 32768 { return 0 }
+    for i in 0..23040u64 { out[i] = table[(m.board.frame[i] & 0x7FFF).to_u64()] }
+    1
+}
+/// Move finished stereo samples into `out`; returns how many frames.
+@export("gb_audio") @overflow(wrap)
+pub fn audio(mut m: Machine, mut out: [f32]) -> u32 {
+    let n = m.board.apu.n.to_u64()
+    if out.len() < n * 2 { m.board.apu.n = 0; return 0 }
+    for i in 0..n * 2 { out[i] = m.board.apu.buf[i] }
+    m.board.apu.n = 0
+    n.to_u32()
+}
+@export("gb_mute") pub fn mute(mut m: Machine, bits: u32) { m.board.apu.mute = bits.to_u8() }
+
+/// Look at memory without disturbing anything.
+@export("gb_peek") pub fn host_peek(m: Machine, rom: [u8], at: u32) -> u32 { peek(m.board, rom, at.to_u16()).to_u32() }
+/// 0-7 B C D E H L F A, 8 SP, 9 PC, 10 colour game, 11 colour hardware, 12 double speed,
+/// 13 battery RAM length, 14 battery RAM changed (cleared by reading), 15 frames drawn, 16 rumble.
+@export("gb_info") @overflow(wrap)
+pub fn info(mut m: Machine, what: u32) -> u32 {
+    if what < 8 { return m.cpu.r[what.to_u64()].to_u32() }
+    match what {
+        8 => m.cpu.sp.to_u32()
+        9 => m.cpu.pc.to_u32()
+        10 => m.board.color.to_u32()
+        11 => m.board.cgb.to_u32()
+        12 => if m.board.step == 2 { 1 } else { 0 }
+        13 => if m.board.cart.battery != 0 { m.board.cart.ram_len } else { 0 }
+        14 => { let d = m.board.cart.dirty.to_u32(); m.board.cart.dirty = 0; d }
+        15 => m.board.ppu.frames
+        16 => m.board.serial_n
+        _ => 0
+    }
+}
+@export("gb_serial") pub fn serial(m: Machine, i: u32) -> u32 { m.board.serial_log[(i & 255).to_u64()].to_u32() }
+
+/// Bytes at the front of the state worth saving; the rest is unused cartridge RAM.
+@export("gb_state_size") @overflow(wrap)
+pub fn state_size(m: Machine) -> u32 { (std.mem.size_of<Machine>() - 131072 + m.board.cart.ram_len.to_u64()).to_u32() }
+
+/// Battery RAM, then the 5 clock registers if the cartridge has a clock.
+@export("gb_battery_get") pub fn battery_get(m: Machine, mut out: [u8]) -> u32 {
+    let n = m.board.cart.ram_len.to_u64()
+    if m.board.cart.battery == 0 || out.len() < n + 5 { return 0 }
+    for i in 0..n { out[i] = m.board.xram[i] }
+    for i in 0..5u64 { out[n + i] = m.board.cart.rtc[i] }
+    (n + 5).to_u32()
+}
+/// Restore battery RAM; `away` seconds are added to the cartridge clock.
+@export("gb_battery_set") pub fn battery_set(mut m: Machine, data: [u8], away: u32) {
+    let n = m.board.cart.ram_len.to_u64()
+    if data.len() < n { return }
+    for i in 0..n { m.board.xram[i] = data[i] }
+    if data.len() < n + 5 || m.board.cart.has_rtc == 0 { return }
+    for i in 0..5u64 { m.board.cart.rtc[i] = data[n + i] }
+    if (m.board.cart.rtc[4] & 0x40) == 0 { for _s in 0..away { rtc_second(mut m.board.cart) } }
+}
+
+/// 384 tiles from a video bank as shades 0-3, laid out 128 by 192, for the live viewer.
+@export("gb_tiles") pub fn tiles(m: Machine, bank: u32, mut out: [u8]) -> u32 {
+    if out.len() < 24576 { return 0 }
+    let base: u64 = if bank != 0 { 0x2000 } else { 0 }
+    for t in 0..384u64 {
+        for y in 0..8u64 {
+            let lo = m.board.vram[base + t * 16 + y * 2]
+            let hi = m.board.vram[base + t * 16 + y * 2 + 1]
+            for x in 0..8u64 {
+                let s = (7 - x).to_u8()
+                out[(t / 16 * 8 + y) * 128 + (t % 16) * 8 + x] = ((lo >> s) & 1) | (((hi >> s) & 1) << 1)
+            }
+        }
+    }
+    1
+}

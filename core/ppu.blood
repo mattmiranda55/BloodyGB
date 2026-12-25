@@ -1,0 +1,468 @@
+/// Graphics. The line timing follows binjgb's state machine (MIT, (c) 2016 Ben Smith).
+///
+/// `mode` is what STAT shows and what locks memory; `irq_mode` is what the STAT interrupt sees,
+/// which can differ by one machine cycle.
+namespace bloodygb
+
+@repr(C)
+pub struct Ppu {
+    /// Caught up to this time, a multiple of 4.
+    t: u64,
+    /// Ticks from `t` to the next state change.
+    left: u32,
+    state: u8, mode: u8, irq_mode: u8,
+    next: u64,
+    line_t: u64,
+    /// When drawing of the current line began.
+    draw_t: u64,
+    lcdc: u8, stat: u8, scy: u8, scx: u8, ly: u8, lyc: u8, wy: u8, wx: u8,
+    pal: [u8; 3],
+    last_ly: u8, line: u8,
+    /// STAT edge detection: the interrupt line, and one-cycle triggers.
+    stat_high: u8, oam_edge: u8, lyc_edge: u8, lyc_now: u8, lyc_shown: u8,
+    /// Next pixel to draw on this line.
+    x: u8,
+    win_line: u8, win_hit: u8, win_drawn: u8,
+    /// Frames still blank after the screen is switched on.
+    blank: u8,
+    n_obj: u8,
+    objs: [u8; 10],
+    bcps: u8, ocps: u8,
+    /// Colour RAM: 64 bytes background, then 64 bytes objects.
+    cram: [u8; 128],
+    /// Resolved output colours: 8 background palettes, then 8 object palettes.
+    lut: [u16; 64],
+    /// Per pixel of this line: colour index, 0x40 taken by an object, 0x80 background priority.
+    mark: [u8; 160],
+    frames: u32,
+}
+
+const S_HBLANK: u8 = 0
+const S_LINE_START: u8 = 1
+const S_VBLANK: u8 = 2
+const S_VBLANK_REST: u8 = 3
+const S_LAST_LY0: u8 = 4
+const S_LAST_LYC: u8 = 5
+const S_LAST_END: u8 = 6
+const S_ON: u8 = 7
+const S_OAM: u8 = 8
+const S_DRAW_EARLY: u8 = 9
+const S_DRAW: u8 = 10
+const S_DRAW_END: u8 = 11
+
+const LINE: u32 = 456
+
+fn vram_locked(b: Board, write: bool) -> bool {
+    if (b.ppu.lcdc & 0x80) == 0 { return false }
+    b.ppu.mode == 3 || (!write && b.ppu.mode == 2 && b.ppu.left == 4)
+}
+fn oam_locked(b: Board, write: bool) -> bool {
+    if (b.ppu.lcdc & 0x80) == 0 { return false }
+    if b.ppu.mode == 3 { return true }
+    if write { b.ppu.mode == 2 && b.ppu.left != 4 } else { b.ppu.mode == 2 || b.ppu.oam_edge != 0 }
+}
+fn read_stat(b: Board) -> u8 {
+    if (b.ppu.lcdc & 0x80) == 0 { return 0x80 | b.ppu.stat | (b.ppu.lyc_shown << 2) }
+    0x80 | b.ppu.stat | (b.ppu.lyc_shown << 2) | b.ppu.mode
+}
+
+fn stat_rises(b: Board) -> bool {
+    let s = b.ppu.stat
+    ((s & 0x08) != 0 && b.ppu.irq_mode == 0) || ((s & 0x10) != 0 && b.ppu.irq_mode == 1)
+        || ((s & 0x20) != 0 && b.ppu.oam_edge != 0) || ((s & 0x40) != 0 && b.ppu.lyc_edge != 0)
+}
+fn stat_holds(b: Board) -> bool {
+    let s = b.ppu.stat
+    ((s & 0x08) != 0 && b.ppu.irq_mode == 0) || ((s & 0x10) != 0 && b.ppu.irq_mode == 1)
+        || ((s & 0x20) != 0 && b.ppu.irq_mode == 2) || ((s & 0x40) != 0 && b.ppu.lyc_now != 0)
+}
+fn check_stat(mut b: Board, at: u64) {
+    if b.ppu.stat_high == 0 && stat_rises(b) {
+        let slow = ((b.ppu.stat & 0x10) != 0 && b.ppu.irq_mode == 1) || ((b.ppu.stat & 0x40) != 0 && b.ppu.lyc_edge != 0)
+        raise(mut b, STAT, if slow { at } else { 0 })
+        b.ppu.stat_high = 1
+    } else if !stat_holds(b) { b.ppu.stat_high = 0 }
+}
+fn check_lyc(mut b: Board, write: bool) {
+    if b.ppu.ly == b.ppu.lyc || (write && b.ppu.last_ly == 153 && b.ppu.lyc == 153) {
+        b.ppu.lyc_edge = 1
+        b.ppu.lyc_now = 1
+    } else {
+        b.ppu.lyc_edge = 0
+        b.ppu.lyc_now = 0
+        b.ppu.lyc_shown = 0
+        // Changing LYC in the very cycle it matched takes the request back.
+        if write && b.late_t == b.now && (b.late & STAT) != 0 && !stat_rises(b) {
+            b.late = b.late & (STAT ^ 0xFF)
+            b.iff = b.iff & (STAT ^ 0xFF)
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn ppu_sync(mut b: Board, rom: [u8]) {
+    let to = b.now & 0xFFFFFFFFFFFFFFFC
+    if to <= b.ppu.t { return }
+    if (b.ppu.lcdc & 0x80) == 0 { b.ppu.t = to; return }
+    while b.ppu.t < to {
+        // The first cycle after a state change commits its delayed flags.
+        b.ppu.oam_edge = 0
+        b.ppu.lyc_edge = 0
+        b.ppu.lyc_shown = b.ppu.lyc_now
+        b.ppu.last_ly = b.ppu.ly
+        let gone = to - b.ppu.t
+        if gone < b.ppu.left.to_u64() {
+            b.ppu.left = b.ppu.left - gone.to_u32()
+            b.ppu.t = to
+            break
+        }
+        let at = b.ppu.t + b.ppu.left.to_u64() - 4
+        b.ppu.t = at + 4
+        ppu_event(mut b, rom, at)
+    }
+    b.ppu.next = b.ppu.t + b.ppu.left.to_u64()
+    schedule(mut b)
+}
+
+@overflow(wrap)
+fn ppu_event(mut b: Board, rom: [u8], at: u64) {
+    let seen = at + 4
+    match b.ppu.state {
+        S_HBLANK | S_VBLANK_REST => {
+            let from_hblank = b.ppu.state == S_HBLANK
+            b.ppu.line = b.ppu.line + 1
+            b.ppu.ly = b.ppu.ly + 1
+            b.ppu.line_t = at
+            check_lyc(mut b, false)
+            b.ppu.left = 4
+            if from_hblank {
+                b.ppu.oam_edge = 1
+                if b.ppu.win_drawn != 0 { b.ppu.win_line = b.ppu.win_line + 1; b.ppu.win_drawn = 0 }
+                if b.ppu.ly == 144 {
+                    b.ppu.state = S_VBLANK
+                    b.ppu.irq_mode = 1
+                    b.ppu.frames = b.ppu.frames + 1
+                    raise(mut b, VBLANK, seen)
+                    b.frame_done = 1
+                    if b.ppu.blank != 0 { b.ppu.blank = b.ppu.blank - 1 }
+                } else {
+                    b.ppu.state = S_LINE_START
+                    b.ppu.irq_mode = 2
+                }
+            } else if b.ppu.ly == 153 { b.ppu.state = S_LAST_LY0 }
+            else { b.ppu.left = LINE }
+            check_stat(mut b, seen)
+        }
+        S_LINE_START => {
+            b.ppu.state = S_OAM
+            b.ppu.left = 80
+            b.ppu.mode = 2
+        }
+        S_VBLANK => {
+            b.ppu.state = S_VBLANK_REST
+            b.ppu.left = LINE - 4
+            b.ppu.mode = 1
+            check_stat(mut b, seen)
+        }
+        S_LAST_LY0 => {
+            b.ppu.state = S_LAST_LYC
+            b.ppu.left = 4
+            b.ppu.ly = 0
+        }
+        S_LAST_LYC => {
+            b.ppu.state = S_LAST_END
+            b.ppu.left = LINE - 8
+            check_lyc(mut b, false)
+            check_stat(mut b, seen)
+        }
+        S_LAST_END => {
+            b.ppu.state = S_LINE_START
+            b.ppu.left = 4
+            b.ppu.line_t = at
+            b.ppu.line = 0
+            b.ppu.win_line = 0
+            b.ppu.win_hit = 0
+            b.ppu.oam_edge = 1
+            b.ppu.mode = 0
+            b.ppu.irq_mode = 2
+            check_stat(mut b, seen)
+        }
+        S_ON | S_OAM => {
+            if b.ppu.wy == b.ppu.ly { b.ppu.win_hit = 1 }
+            if b.dma_on != 0 { dma_sync(mut b, rom) }
+            if b.ppu.state == S_OAM { scan_oam(mut b, at - 80) }
+            let len = draw_ticks(b)
+            if b.ppu.state == S_ON || (len & 3) != 0 { b.ppu.state = S_DRAW }
+            else { b.ppu.state = S_DRAW_EARLY; len = len - 1 }
+            b.ppu.left = len & 0xFFFFFFFC
+            b.ppu.mode = 3
+            b.ppu.irq_mode = 3
+            b.ppu.draw_t = at
+            b.ppu.x = 0
+            check_stat(mut b, seen)
+        }
+        S_DRAW_EARLY => {
+            b.ppu.state = S_DRAW_END
+            b.ppu.left = 4
+            b.ppu.irq_mode = 0
+            check_stat(mut b, seen)
+        }
+        _ => {
+            b.ppu.irq_mode = 0
+            draw_to(mut b, 160)
+            b.ppu.state = S_HBLANK
+            b.ppu.left = LINE - (at - b.ppu.line_t).to_u32()
+            b.ppu.mode = 0
+            if b.hdma_on == 2 { b.hdma_go = 1 }
+            check_stat(mut b, seen)
+        }
+    }
+}
+
+/// Pick up to 10 objects for this line, highest priority first.
+@overflow(wrap)
+fn scan_oam(mut b: Board, start: u64) {
+    let n: u64 = 0
+    let tall: u8 = if (b.ppu.lcdc & 4) != 0 { 16 } else { 8 }
+    let by_x = b.color == 0 || (b.opri & 1) != 0
+    for i in 0..40u64 {
+        let row = b.ppu.line + 16 - b.oam[i * 4]
+        let t = start + i * 2
+        if row < tall && !(t >= b.dma_from && t < b.dma_to) {
+            let j = n
+            if by_x {
+                while j > 0 && b.oam[i * 4 + 1] < b.oam[b.ppu.objs[j - 1].to_u64() * 4 + 1] {
+                    b.ppu.objs[j] = b.ppu.objs[j - 1]
+                    j = j - 1
+                }
+            }
+            b.ppu.objs[j] = i.to_u8()
+            n = n + 1
+            if n == 10 { break }
+        }
+    }
+    b.ppu.n_obj = n.to_u8()
+}
+
+/// Length of mode 3: 172 ticks plus stalls for fine scroll and each object.
+@overflow(wrap)
+fn draw_ticks(b: Board) -> u32 {
+    let fine = (b.ppu.scx & 7).to_u32()
+    let ticks = 172 + fine
+    if (b.ppu.lcdc & 2) == 0 && b.color == 0 { return ticks }
+    let stall: [u32; 23] = [0; 23]
+    let zero = false
+    for k in 0..b.ppu.n_obj.to_u64() {
+        let x = b.oam[b.ppu.objs[k].to_u64() * 4 + 1].to_u32()
+        if x >= 168 { continue }
+        if x == 0 && !zero { zero = true; ticks = ticks + fine }
+        let p = x + fine
+        let s = if (p & 7) < 5 { 5 - (p & 7) } else { 0 }
+        let c = (p >> 3).to_u64()
+        if s > stall[c] { stall[c] = s }
+        ticks = ticks + 6
+    }
+    for c in 0..23u64 { ticks = ticks + stall[c] }
+    ticks
+}
+
+/// Draw up to where the beam is now, before a register that affects drawing changes.
+@overflow(wrap)
+fn ppu_catch_up(mut b: Board, rom: [u8]) {
+    ppu_sync(mut b, rom)
+    if (b.ppu.lcdc & 0x80) == 0 || b.ppu.mode != 3 { return }
+    let gone = b.now - b.ppu.draw_t
+    draw_to(mut b, if gone >= 160 { 160 } else { gone.to_u8() })
+}
+
+@overflow(wrap)
+fn draw_to(mut b: Board, end: u8) {
+    let x0 = b.ppu.x
+    if end <= x0 { return }
+    b.ppu.x = end
+    if b.ppu.blank != 0 { return }
+    let lcdc = b.ppu.lcdc
+    let from = x0.to_u64()
+    let to = end.to_u64()
+    let base = b.ppu.line.to_u64() * 160
+    if (lcdc & 1) != 0 || b.color != 0 {
+        let split = to
+        if (lcdc & 0x20) != 0 && b.ppu.win_hit != 0 && b.ppu.wx < 167 {
+            split = if b.ppu.wx < 7 { 0 } else { b.ppu.wx.to_u64() - 7 }
+            if split < to { b.ppu.win_drawn = 1 }
+        }
+        let bg_end = min64(split, to)
+        if from < bg_end {
+            let map: u64 = if (lcdc & 8) != 0 { 0x1C00 } else { 0x1800 }
+            draw_tiles(mut b, from, bg_end, map, from + b.ppu.scx.to_u64(), b.ppu.line + b.ppu.scy)
+        }
+        if split < to {
+            let map: u64 = if (lcdc & 0x40) != 0 { 0x1C00 } else { 0x1800 }
+            let x = if from > split { from } else { split }
+            draw_tiles(mut b, x, to, map, x + 7 - b.ppu.wx.to_u64(), b.ppu.win_line)
+        }
+    } else {
+        let blank = if b.cgb != 0 { b.ppu.lut[0] } else { 0 }
+        for x in from..to { b.frame[base + x] = blank; b.ppu.mark[x] = 0 }
+    }
+    if (lcdc & 2) != 0 && b.ppu.n_obj != 0 { draw_objects(mut b, from, to) }
+}
+
+@overflow(wrap)
+fn draw_tiles(mut b: Board, from: u64, to: u64, map: u64, mx0: u64, my: u8) {
+    let x = from
+    let mx = mx0
+    let base = b.ppu.line.to_u64() * 160
+    let row_map = map + (my >> 3).to_u64() * 32
+    let color = b.color != 0
+    while x < to {
+        let at = row_map + ((mx >> 3) & 31)
+        let tile = b.vram[at & 0x3FFF].to_u64()
+        let attr = if color { b.vram[(at + 0x2000) & 0x3FFF] } else { 0 }
+        let row = (if (attr & 0x40) != 0 { 7 - (my & 7) } else { my & 7 }).to_u64()
+        let addr = (if (b.ppu.lcdc & 0x10) != 0 || tile > 127 { tile * 16 } else { 0x1000 + tile * 16 }) + row * 2 + (if (attr & 8) != 0 { 0x2000 } else { 0 })
+        let lo = b.vram[addr & 0x3FFF].to_u32()
+        let hi = b.vram[(addr + 1) & 0x3FFF].to_u32()
+        let pal = (attr & 7).to_u64() * 4
+        let keep = attr & 0x80
+        let bit = mx & 7
+        let n = min64(8 - bit, to - x)
+        let flip = (attr & 0x20) != 0
+        for i in 0..n {
+            let s = (if flip { bit + i } else { 7 - bit - i }).to_u32()
+            let c = ((lo >> s) & 1) | (((hi >> s) & 1) << 1)
+            b.ppu.mark[x + i] = c.to_u8() | keep
+            b.frame[base + x + i] = b.ppu.lut[pal + c.to_u64()]
+        }
+        x = x + n
+        mx = mx + n
+    }
+}
+
+@overflow(wrap)
+fn draw_objects(mut b: Board, from: u64, to: u64) {
+    let base = b.ppu.line.to_u64() * 160
+    let tall = (b.ppu.lcdc & 4) != 0
+    let on_top = b.color != 0 && (b.ppu.lcdc & 1) == 0
+    for k in 0..b.ppu.n_obj.to_u64() {
+        let o = b.ppu.objs[k].to_u64() * 4
+        let ox = b.oam[o + 1].to_u64()
+        if ox == 0 || ox >= to + 8 || ox <= from { continue }
+        let attr = b.oam[o + 3]
+        let row = b.ppu.line + 16 - b.oam[o]
+        let high: u8 = if tall { 15 } else { 7 }
+        if row > high { continue }
+        if (attr & 0x40) != 0 { row = high - row }
+        let tile = (if tall { b.oam[o + 2] & 0xFE } else { b.oam[o + 2] }).to_u64()
+        let addr = tile * 16 + row.to_u64() * 2 + (if b.color != 0 && (attr & 8) != 0 { 0x2000 } else { 0 })
+        let lo = b.vram[addr & 0x3FFF].to_u32()
+        let hi = b.vram[(addr + 1) & 0x3FFF].to_u32()
+        let pal = 32 + (if b.color != 0 { (attr & 7).to_u64() } else { ((attr >> 4) & 1).to_u64() }) * 4
+        for i in 0..8u64 {
+            let px = ox + i
+            if px < from + 8 || px >= to + 8 { continue }
+            let x = px - 8
+            let s = (if (attr & 0x20) != 0 { i } else { 7 - i }).to_u32()
+            let c = ((lo >> s) & 1) | (((hi >> s) & 1) << 1)
+            let m = b.ppu.mark[x]
+            if c == 0 || (m & 0x40) != 0 { continue }
+            // The first opaque object owns the pixel even when it hides behind the background.
+            b.ppu.mark[x] = m | 0x40
+            if on_top || (m & 3) == 0 || ((attr | m) & 0x80) == 0 { b.frame[base + x] = b.ppu.lut[pal + c.to_u64()] }
+        }
+    }
+}
+
+// ---- Palettes and registers
+
+/// Refresh output colours for a DMG palette register. On colour hardware running an old game the
+/// shades pick from palettes the boot ROM installed.
+@overflow(wrap)
+fn pal_update(mut b: Board, i: u64) {
+    let v = b.ppu.pal[i].to_u32()
+    for c in 0..4u64 {
+        let shade = (v >> (c * 2).to_u32()) & 3
+        let at = if i == 0 { c } else { 32 + (i - 1) * 4 + c }
+        let src = if i == 0 { shade.to_u64() } else { 32 + (i - 1) * 4 + shade.to_u64() }
+        b.ppu.lut[at] = if b.cgb != 0 { cram_color(b, src) } else { (shade + i.to_u32() * 4).to_u16() }
+    }
+}
+@overflow(wrap)
+fn cram_color(b: Board, i: u64) -> u16 { (b.ppu.cram[i * 2].to_u16() | (b.ppu.cram[i * 2 + 1].to_u16() << 8)) & 0x7FFF }
+
+@overflow(wrap)
+fn cram_write(mut b: Board, rom: [u8], which: u64, v: u8) {
+    ppu_catch_up(mut b, rom)
+    let ps = if which == 0 { b.ppu.bcps } else { b.ppu.ocps }
+    if b.ppu.mode != 3 || (b.ppu.lcdc & 0x80) == 0 {
+        let i = which * 64 + (ps & 63).to_u64()
+        b.ppu.cram[i] = v
+        b.ppu.lut[i / 2] = cram_color(b, i / 2)
+    }
+    if (ps & 0x80) != 0 {
+        let n = 0x80 | ((ps + 1) & 63)
+        if which == 0 { b.ppu.bcps = n } else { b.ppu.ocps = n }
+    }
+}
+
+@overflow(wrap)
+fn lcdc_write(mut b: Board, v: u8) {
+    let before = b.ppu.lcdc
+    b.ppu.lcdc = v
+    if ((before ^ v) & 0x80) == 0 { return }
+    b.ppu.mode = 0
+    b.ppu.ly = 0
+    b.ppu.line = 0
+    b.ppu.x = 0
+    b.ppu.win_line = 0
+    b.ppu.win_hit = 0
+    b.ppu.win_drawn = 0
+    b.ppu.t = b.now & 0xFFFFFFFFFFFFFFFC
+    if (v & 0x80) != 0 {
+        check_lyc(mut b, false)
+        b.ppu.state = S_ON
+        b.ppu.left = 80
+        b.ppu.line_t = b.ppu.t - 8
+        b.ppu.irq_mode = 2
+        b.ppu.blank = 1
+        b.ppu.n_obj = 0
+        b.ppu.next = b.ppu.t + 80
+    } else {
+        b.ppu.next = NEVER
+        let white = if b.cgb != 0 { 0x7FFF } else { 0 }
+        for i in 0..23040u64 { b.frame[i] = white }
+    }
+    schedule(mut b)
+}
+
+@overflow(wrap)
+fn ppu_write(mut b: Board, rom: [u8], at: u16, v: u8) {
+    ppu_catch_up(mut b, rom)
+    match at {
+        0xFF40 => { lcdc_write(mut b, v) }
+        0xFF41 => {
+            if (b.ppu.lcdc & 0x80) != 0 && b.ppu.stat_high == 0 {
+                // DMG briefly behaves as if every source were enabled; colour hardware does not.
+                let on = if b.cgb != 0 { v } else { 0x58 }
+                let add = on & (b.ppu.stat ^ 0xFF)
+                if ((add & 0x08) != 0 && b.ppu.irq_mode == 0) || ((add & 0x10) != 0 && b.ppu.irq_mode == 1) || ((add & 0x40) != 0 && b.ppu.lyc_now != 0) {
+                    raise(mut b, STAT, 0)
+                    b.ppu.stat_high = 1
+                }
+            }
+            b.ppu.stat = v & 0x78
+        }
+        0xFF42 => { b.ppu.scy = v }
+        0xFF43 => { b.ppu.scx = v }
+        0xFF45 => {
+            b.ppu.lyc = v
+            if (b.ppu.lcdc & 0x80) != 0 { check_lyc(mut b, true); check_stat(mut b, b.now) }
+        }
+        0xFF47 => { b.ppu.pal[0] = v; if b.color == 0 { pal_update(mut b, 0) } }
+        0xFF48 => { b.ppu.pal[1] = v; if b.color == 0 { pal_update(mut b, 1) } }
+        0xFF49 => { b.ppu.pal[2] = v; if b.color == 0 { pal_update(mut b, 2) } }
+        0xFF4A => { b.ppu.wy = v }
+        0xFF4B => { b.ppu.wx = v }
+        _ => {}
+    }
+}

@@ -1,0 +1,111 @@
+/// DIV and TIMA. The divider is never stored: it is the time since it was last zeroed.
+namespace bloodygb
+
+@repr(C)
+pub struct Timer {
+    /// `now` when the divider was zero.
+    zero: u64,
+    /// Divider value (not wrapped) that `tima` is correct for.
+    seen: u64,
+    /// When an overflowed TIMA reloads from TMA, or `NEVER`.
+    reload: u64,
+    reloaded: u64,
+    next: u64,
+    tima: u8, tma: u8, tac: u8,
+}
+
+/// The 16-bit system counter, without wrapping. It counts CPU clocks, so double speed doubles it.
+@inline(always) @overflow(wrap)
+fn clock_at(b: Board, t: u64) -> u64 { (t - b.timer.zero) * (if b.step == 2 { 2 } else { 1 }) }
+@inline(always)
+fn clock(b: Board) -> u64 { clock_at(b, b.now) }
+
+/// TIMA counts falling edges of one divider bit; this is the time between them in clocks.
+fn tima_period(tac: u8) -> u64 { match tac & 3 { 0 => 1024, 1 => 16, 2 => 64, _ => 256 } }
+fn tima_signal(b: Board, tac: u8) -> bool { (tac & 4) != 0 && (clock(b) & (tima_period(tac) / 2)) != 0 }
+
+@overflow(wrap)
+fn timer_sync(mut b: Board) {
+    let per = tima_period(b.timer.tac)
+    let shift: u64 = if b.step == 2 { 1 } else { 0 }
+    let to = clock(b)
+    if (b.timer.tac & 4) != 0 {
+        let left = to / per - b.timer.seen / per
+        while left > 0 {
+            if b.timer.reload <= b.now { timer_reload(mut b) }
+            let need = 256 - b.timer.tima.to_u64()
+            if left < need { b.timer.tima = b.timer.tima + left.to_u8(); break }
+            left = left - need
+            let edge = (b.timer.seen / per + need) * per
+            b.timer.seen = edge
+            b.timer.tima = 0
+            overflow(mut b, b.timer.zero + (edge >> shift))
+        }
+    }
+    b.timer.seen = to
+    if b.timer.reload <= b.now { timer_reload(mut b) }
+    timer_plan(mut b)
+}
+/// TIMA wrapped at time `at`: it reads 0 for one machine cycle, then takes TMA.
+@overflow(wrap)
+fn overflow(mut b: Board, at: u64) {
+    b.timer.reload = at + b.step.to_u64()
+    raise(mut b, TIMER, at)
+}
+fn timer_reload(mut b: Board) {
+    b.timer.tima = b.timer.tma
+    b.timer.reloaded = b.timer.reload
+    b.timer.reload = NEVER
+}
+@overflow(wrap)
+fn timer_plan(mut b: Board) {
+    b.timer.next = b.timer.reload
+    if (b.timer.tac & 4) != 0 && b.timer.reload == NEVER {
+        let per = tima_period(b.timer.tac)
+        let edge = (b.timer.seen / per + 256 - b.timer.tima.to_u64()) * per
+        b.timer.next = b.timer.zero + (if b.step == 2 { edge / 2 } else { edge })
+    }
+    schedule(mut b)
+}
+/// A falling edge caused by a register write rather than by time.
+@overflow(wrap)
+fn tima_bump(mut b: Board) {
+    b.timer.tima = b.timer.tima + 1
+    if b.timer.tima == 0 { overflow(mut b, b.now) }
+}
+@overflow(wrap)
+fn write_div(mut b: Board) {
+    timer_sync(mut b)
+    apu_sync(mut b)
+    if tima_signal(b, b.timer.tac) { tima_bump(mut b) }
+    apu_div_reset(mut b)
+    b.timer.zero = b.now
+    b.timer.seen = 0
+    timer_plan(mut b)
+}
+@overflow(wrap)
+fn write_tima(mut b: Board, v: u8) {
+    timer_sync(mut b)
+    // Ignored in the cycle TMA is copied; in the cycle before, it cancels the reload.
+    if b.timer.reloaded != b.now { b.timer.tima = v }
+    if b.timer.reload != NEVER {
+        b.timer.reload = NEVER
+        b.iff = b.iff & (TIMER ^ 0xFF)
+    }
+    timer_plan(mut b)
+}
+@overflow(wrap)
+fn write_tma(mut b: Board, v: u8) {
+    timer_sync(mut b)
+    b.timer.tma = v
+    if b.timer.reloaded == b.now { b.timer.tima = v }
+    timer_plan(mut b)
+}
+@overflow(wrap)
+fn write_tac(mut b: Board, v: u8) {
+    timer_sync(mut b)
+    let before = tima_signal(b, b.timer.tac)
+    b.timer.tac = v & 7
+    if before && !tima_signal(b, b.timer.tac) { tima_bump(mut b) }
+    timer_plan(mut b)
+}

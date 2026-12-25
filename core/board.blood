@@ -1,0 +1,389 @@
+/// The console around the CPU. Hardware is lazy: each block remembers when it was last brought up
+/// to date and catches up when a register is touched or an event (`next`) comes due.
+///
+/// Clocks: `now` counts 4.194304 MHz ticks. A machine cycle is 4 ticks, or 2 in double speed.
+namespace bloodygb
+
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF
+
+const VBLANK: u8 = 1
+const STAT: u8 = 2
+const TIMER: u8 = 4
+const SERIAL: u8 = 8
+const JOYPAD: u8 = 16
+
+@repr(C)
+pub struct Board {
+    now: u64,
+    next: u64,
+    // Interrupts. `late` holds bits raised during machine cycle `late_t`: the CPU can already
+    // dispatch them, but reading IF in that same cycle still returns the old value.
+    late_t: u64,
+    /// When `joy_new` takes effect.
+    joy_t: u64,
+    ie: u8, iff: u8, late: u8,
+    /// Colour hardware, and whether the game uses its colour features.
+    cgb: u8, color: u8,
+    /// Ticks per machine cycle: 4, or 2 in double speed.
+    step: u8, speed_armed: u8,
+    joy: u8, joy_sel: u8, joy_new: u8,
+    vbank: u8, wbank: u8, svbk: u8, rp: u8, ff72: u8, ff73: u8, ff74: u8, ff75: u8, opri: u8,
+    /// Set at the start of vertical blank; the host clears it.
+    frame_done: u8,
+    // OAM DMA
+    dma_on: u8, dma_reg: u8, dma_pos: u8, dma_src: u16, dma_t: u64,
+    /// When the last transfer blocked OAM from and until; rendering cannot see objects then.
+    dma_from: u64, dma_to: u64,
+    // VRAM DMA
+    hdma_src: u16, hdma_dst: u16, hdma_len: u8, hdma_on: u8, hdma_go: u8,
+    // Serial
+    sb: u8, sc: u8, serial_n: u32, serial_t: u64,
+    /// Bytes sent over the link cable, so test ROMs can report without a screen.
+    serial_log: [u8; 256],
+    timer: Timer,
+    ppu: Ppu,
+    apu: Apu,
+    cart: Cart,
+    oam: [u8; 160],
+    hram: [u8; 128],
+    vram: [u8; 16384],
+    wram: [u8; 32768],
+    /// DMG: shade in bits 0-1, layer (0 background, 1 OBP0, 2 OBP1) in bits 2-3. Colour: RGB555.
+    frame: [u16; 23040],
+    /// Last, so a save state can stop after the RAM the cartridge really has.
+    xram: [u8; 131072],
+}
+
+@inline(always)
+fn min64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Raise interrupt bits at time `at`. The register shows them once `now` has passed `at`.
+fn raise(mut b: Board, bits: u8, at: u64) {
+    b.iff = b.iff | bits
+    if at >= b.now {
+        if b.late_t != b.now { b.late = 0; b.late_t = b.now }
+        b.late = b.late | bits
+    }
+}
+
+fn read_if(b: Board) -> u8 {
+    let v = if b.late_t == b.now { b.iff & (b.late ^ 0xFF) } else { b.iff }
+    v | 0xE0
+}
+
+/// Recompute when hardware next needs attention.
+fn schedule(mut b: Board) {
+    let t = min64(b.timer.next, b.ppu.next)
+    b.next = min64(t, min64(b.serial_t, b.joy_t))
+}
+
+@inline(never)
+fn sync_events(mut b: Board, rom: [u8]) {
+    if b.now >= b.timer.next { timer_sync(mut b) }
+    if b.now >= b.ppu.next { ppu_sync(mut b, rom) }
+    if b.now >= b.serial_t { serial_done(mut b) }
+    if b.now >= b.joy_t { b.joy_t = NEVER; let was = joy_lines(b); b.joy = b.joy_new; joy_edge(mut b, was) }
+    schedule(mut b)
+}
+
+// ---- Serial: nothing is ever plugged in, so every incoming bit is 1.
+
+@overflow(wrap)
+fn serial_bit_ticks(b: Board) -> u64 {
+    let clocks: u64 = if b.cgb != 0 && (b.sc & 2) != 0 { 16 } else { 512 }
+    if b.step == 2 { clocks / 2 } else { clocks }
+}
+@overflow(wrap)
+fn serial_done(mut b: Board) {
+    b.serial_t = NEVER
+    b.sb = 0xFF
+    b.sc = b.sc & 0x7F
+    raise(mut b, SERIAL, 0)
+}
+@overflow(wrap)
+fn serial_start(mut b: Board, v: u8) {
+    b.sc = v
+    b.serial_t = NEVER
+    if (v & 0x80) != 0 {
+        b.serial_log[(b.serial_n & 255).to_u64()] = b.sb
+        b.serial_n = b.serial_n + 1
+        if (v & 1) != 0 {
+            // Bits shift on edges of the divider, so the first one can come early.
+            let bit = serial_bit_ticks(b)
+            b.serial_t = b.now + bit * 8 - (b.now - b.timer.zero) % bit
+        }
+    }
+    schedule(mut b)
+}
+@overflow(wrap)
+fn read_sb(b: Board) -> u8 {
+    if b.serial_t == NEVER { return b.sb }
+    let left = (b.serial_t - b.now + serial_bit_ticks(b) - 1) / serial_bit_ticks(b)
+    let sent = if left > 8 { 0 } else { 8 - left }
+    if sent == 0 { b.sb } else { ((b.sb.to_u32() << sent.to_u32()) | ((1u32 << sent.to_u32()) - 1)).to_u8() }
+}
+
+// ---- Joypad. `joy` bits: right left up down A B select start, 1 = pressed.
+
+fn joy_lines(b: Board) -> u8 {
+    let v: u8 = 0
+    if (b.joy_sel & 0x10) == 0 { v = v | (b.joy & 15) }
+    if (b.joy_sel & 0x20) == 0 { v = v | (b.joy >> 4) }
+    v ^ 15
+}
+fn joy_edge(mut b: Board, before: u8) {
+    if (before & (joy_lines(b) ^ 15)) != 0 { raise(mut b, JOYPAD, 0) }
+}
+
+// ---- OAM DMA: one byte per machine cycle after a one-cycle delay.
+
+@overflow(wrap)
+fn dma_start(mut b: Board, rom: [u8], v: u8) {
+    dma_sync(mut b, rom)
+    b.dma_reg = v
+    // A restart leaves the old transfer blocking OAM until the new one begins.
+    b.dma_on = if b.dma_on >= 2 { 3 } else { 1 }
+    b.dma_pos = 0
+    b.dma_t = b.now + b.step.to_u64()
+    b.dma_src = v.to_u16() << 8
+}
+/// `dma_on`: 0 off, 1 starting, 2 copying, 3 restarting while still blocking.
+@inline(never) @overflow(wrap)
+fn dma_sync(mut b: Board, rom: [u8]) {
+    while b.dma_on != 0 && b.dma_t < b.now {
+        if b.dma_pos == 160 { b.dma_on = 0; return }
+        if b.dma_on != 2 {
+            if b.dma_on == 1 { b.dma_from = b.dma_t }
+            b.dma_on = 2
+            b.dma_to = b.dma_t + 160 * b.step.to_u64()
+        }
+        b.dma_t = b.dma_t + b.step.to_u64()
+        // Sources past the end of work RAM wrap into its echo.
+        let src = b.dma_src + b.dma_pos.to_u16()
+        let v = peek(b, rom, if src >= 0xE000 { src - 0x2000 } else { src })
+        b.oam[b.dma_pos.to_u64()] = v
+        b.dma_pos = b.dma_pos + 1
+    }
+}
+
+// ---- VRAM DMA (colour only): 16 bytes per block, 2 bytes every 4 ticks at either speed.
+
+@overflow(wrap)
+fn hdma_block(mut b: Board, rom: [u8]) {
+    b.now = b.now + b.step.to_u64()
+    for _i in 0..8u64 {
+        b.now = b.now + 4
+        if b.now >= b.next { sync_events(mut b, rom) }
+        for _k in 0..2u64 {
+            let src = b.hdma_src
+            let v = if src >= 0x8000 && src < 0xA000 { 0xFF } else { peek(b, rom, if src >= 0xE000 { src - 0x4000 } else { src }) }
+            vram_write(mut b, rom, 0x8000 | (b.hdma_dst & 0x1FFF), v)
+            b.hdma_src = b.hdma_src + 1
+            b.hdma_dst = b.hdma_dst + 1
+        }
+    }
+    b.hdma_len = b.hdma_len - 1
+    if b.hdma_len == 0xFF || b.hdma_on == 2 { b.hdma_go = 0 }
+    if b.hdma_len == 0xFF { b.hdma_on = 0 }
+}
+@overflow(wrap)
+fn hdma_write(mut b: Board, v: u8) {
+    if b.hdma_on == 2 && (v & 0x80) == 0 {
+        b.hdma_on = 0
+        b.hdma_len = b.hdma_len | 0x80
+        return
+    }
+    b.hdma_len = v & 0x7F
+    b.hdma_on = if (v & 0x80) != 0 { 2 } else { 1 }
+    // Block mode starts at once if the screen is already in horizontal blank, or off.
+    b.hdma_go = if b.hdma_on == 1 || b.ppu.mode == 0 { 1 } else { 0 }
+}
+
+// ---- Memory map
+
+@inline(always) @overflow(wrap)
+fn wram_at(b: Board, at: u16) -> u64 {
+    let a = at.to_u64() & 0x1FFF
+    if a < 0x1000 { a } else { (a & 0xFFF) + b.wbank.to_u64() * 0x1000 }
+}
+
+/// Read without advancing time or side effects: used by DMA and the debugger.
+@overflow(wrap)
+fn peek(b: Board, rom: [u8], at: u16) -> u8 {
+    if at < 0x8000 { return rom_read(b.cart, rom, at) }
+    if at < 0xA000 { return b.vram[(at & 0x1FFF).to_u64() + b.vbank.to_u64() * 0x2000] }
+    if at < 0xC000 { return cart_ram_read(b, at) }
+    if at < 0xFE00 { return b.wram[wram_at(b, at)] }
+    if at < 0xFEA0 { return b.oam[(at & 0xFF).to_u64()] }
+    if at >= 0xFF80 && at < 0xFFFF { return b.hram[(at & 0x7F).to_u64()] }
+    if at == 0xFFFF { return b.ie }
+    0xFF
+}
+
+@inline(always)
+fn rom_read(k: Cart, rom: [u8], at: u16) -> u8 {
+    let i = if at < 0x4000 { k.rom0.to_u64() + at.to_u64() } else { k.romx.to_u64() + (at & 0x3FFF).to_u64() }
+    if i < rom.len() { rom[i] } else { 0xFF }
+}
+
+@inline(never) @overflow(wrap)
+fn read_slow(mut b: Board, rom: [u8], at: u16) -> u8 {
+    if b.dma_on != 0 { dma_sync(mut b, rom) }
+    if at < 0xA000 {
+        ppu_sync(mut b, rom)
+        return if vram_locked(b, false) { 0xFF } else { b.vram[(at & 0x1FFF).to_u64() + b.vbank.to_u64() * 0x2000] }
+    }
+    if at < 0xC000 { cart_sync(mut b); return cart_ram_read(b, at) }
+    if at < 0xFEA0 {
+        ppu_sync(mut b, rom)
+        return if b.dma_on >= 2 || oam_locked(b, false) { 0xFF } else { b.oam[(at & 0xFF).to_u64()] }
+    }
+    if at < 0xFF00 { return if b.cgb != 0 { (at & 0xF0).to_u8() | ((at & 0xF0) >> 4).to_u8() } else { 0 } }
+    read_io(mut b, rom, at)
+}
+@inline(never) @overflow(wrap)
+fn write_slow(mut b: Board, rom: [u8], at: u16, v: u8) {
+    if b.dma_on != 0 { dma_sync(mut b, rom) }
+    if at < 0x8000 { cart_write(mut b, rom, at, v); return }
+    if at < 0xA000 { vram_write(mut b, rom, at, v); return }
+    if at < 0xC000 { cart_sync(mut b); cart_ram_write(mut b, at, v); return }
+    if at < 0xFE00 { b.wram[wram_at(b, at)] = v; return }
+    if at < 0xFEA0 {
+        ppu_sync(mut b, rom)
+        if b.dma_on < 2 && !oam_locked(b, true) { b.oam[(at & 0xFF).to_u64()] = v }
+        return
+    }
+    if at < 0xFF00 { return }
+    write_io(mut b, rom, at, v)
+}
+@overflow(wrap)
+fn vram_write(mut b: Board, rom: [u8], at: u16, v: u8) {
+    ppu_sync(mut b, rom)
+    if !vram_locked(b, true) { b.vram[(at & 0x1FFF).to_u64() + b.vbank.to_u64() * 0x2000] = v }
+}
+
+impl Bus for Board {
+    @inline(always) @overflow(wrap)
+    fn read(mut b: Board, rom: [u8], at: u16) -> u8 {
+        b.now = b.now + b.step.to_u64()
+        if at < 0x8000 { return rom_read(b.cart, rom, at) }
+        if at >= 0xC000 && at < 0xFE00 { return b.wram[wram_at(b, at)] }
+        if at >= 0xFF80 && at < 0xFFFF { return b.hram[(at & 0x7F).to_u64()] }
+        read_slow(mut b, rom, at)
+    }
+    @inline(always) @overflow(wrap)
+    fn write(mut b: Board, rom: [u8], at: u16, v: u8) {
+        b.now = b.now + b.step.to_u64()
+        if at >= 0xFF80 && at < 0xFFFF { b.hram[(at & 0x7F).to_u64()] = v; return }
+        if at >= 0xC000 && at < 0xFE00 && b.dma_on == 0 { b.wram[wram_at(b, at)] = v; return }
+        write_slow(mut b, rom, at, v)
+    }
+    @inline(always) @overflow(wrap)
+    fn idle(mut b: Board) { b.now = b.now + b.step.to_u64() }
+}
+
+// ---- I/O registers
+
+@overflow(wrap)
+fn read_io(mut b: Board, rom: [u8], at: u16) -> u8 {
+    if at >= 0xFF10 && at < 0xFF40 { return apu_read(mut b, at) }
+    match at {
+        0xFF00 => { 0xC0 | b.joy_sel | joy_lines(b) }
+        0xFF01 => { read_sb(b) }
+        0xFF02 => { b.sc | (if b.color != 0 { 0x7C } else { 0x7E }) }
+        0xFF04 => { (clock(b) >> 8).to_u8() }
+        0xFF05 => { timer_sync(mut b); b.timer.tima }
+        0xFF06 => { b.timer.tma }
+        0xFF07 => { b.timer.tac | 0xF8 }
+        0xFF0F => { timer_sync(mut b); ppu_sync(mut b, rom); if b.now >= b.serial_t { serial_done(mut b) }; schedule(mut b); read_if(b) }
+        0xFF40 => { b.ppu.lcdc }
+        0xFF41 => { ppu_sync(mut b, rom); read_stat(b) }
+        0xFF42 => { b.ppu.scy }
+        0xFF43 => { b.ppu.scx }
+        0xFF44 => { ppu_sync(mut b, rom); b.ppu.ly }
+        0xFF45 => { b.ppu.lyc }
+        0xFF46 => { b.dma_reg }
+        0xFF47 => { b.ppu.pal[0] }
+        0xFF48 => { b.ppu.pal[1] }
+        0xFF49 => { b.ppu.pal[2] }
+        0xFF4A => { b.ppu.wy }
+        0xFF4B => { b.ppu.wx }
+        0xFFFF => { b.ie }
+        _ => { if b.cgb != 0 { read_io_cgb(mut b, rom, at) } else { 0xFF } }
+    }
+}
+@overflow(wrap)
+fn read_io_cgb(mut b: Board, rom: [u8], at: u16) -> u8 {
+    match at {
+        0xFF72 => { return b.ff72 }
+        0xFF73 => { return b.ff73 }
+        0xFF75 => { return b.ff75 | 0x8F }
+        0xFF76 => { apu_sync(mut b); return apu_pcm(b, 0) | (apu_pcm(b, 1) << 4) }
+        0xFF77 => { apu_sync(mut b); return apu_pcm(b, 2) | (apu_pcm(b, 3) << 4) }
+        0xFF4F => { return b.vbank | 0xFE }
+        0xFF68 => { return b.ppu.bcps | 0x40 }
+        0xFF6A => { return b.ppu.ocps | 0x40 }
+        _ => {}
+    }
+    if b.color == 0 { return 0xFF }
+    match at {
+        0xFF4D => { (if b.step == 2 { 0x80 } else { 0 }) | b.speed_armed | 0x7E }
+        0xFF55 => { b.hdma_len }
+        0xFF56 => { b.rp | 0x3E }
+        0xFF69 => { ppu_sync(mut b, rom); if b.ppu.mode == 3 { 0xFF } else { b.ppu.cram[(b.ppu.bcps & 63).to_u64()] } }
+        0xFF6B => { ppu_sync(mut b, rom); if b.ppu.mode == 3 { 0xFF } else { b.ppu.cram[64 + (b.ppu.ocps & 63).to_u64()] } }
+        0xFF6C => { b.opri | 0xFE }
+        0xFF70 => { b.svbk | 0xF8 }
+        0xFF74 => { b.ff74 }
+        _ => { 0xFF }
+    }
+}
+
+@overflow(wrap)
+fn write_io(mut b: Board, rom: [u8], at: u16, v: u8) {
+    if at >= 0xFF10 && at < 0xFF40 { apu_write(mut b, at, v); return }
+    match at {
+        0xFF00 => { let before = joy_lines(b); b.joy_sel = v & 0x30; joy_edge(mut b, before) }
+        0xFF01 => { b.sb = v }
+        0xFF02 => { serial_start(mut b, v) }
+        0xFF04 => { write_div(mut b) }
+        0xFF05 => { write_tima(mut b, v) }
+        0xFF06 => { write_tma(mut b, v) }
+        0xFF07 => { write_tac(mut b, v) }
+        0xFF0F => { timer_sync(mut b); ppu_sync(mut b, rom); schedule(mut b); b.iff = v & 0x1F; b.late = 0 }
+        0xFF46 => { dma_start(mut b, rom, v) }
+        0xFFFF => { b.ie = v }
+        _ => {
+            if at >= 0xFF40 && at < 0xFF4C { ppu_write(mut b, rom, at, v) }
+            else if b.cgb != 0 { write_io_cgb(mut b, rom, at, v) }
+        }
+    }
+}
+@overflow(wrap)
+fn write_io_cgb(mut b: Board, rom: [u8], at: u16, v: u8) {
+    match at {
+        0xFF72 => { b.ff72 = v; return }
+        0xFF73 => { b.ff73 = v; return }
+        0xFF75 => { b.ff75 = v & 0x70; return }
+        _ => {}
+    }
+    if b.color == 0 { return }
+    match at {
+        0xFF4D => { b.speed_armed = v & 1 }
+        0xFF4F => { ppu_catch_up(mut b, rom); b.vbank = v & 1 }
+        0xFF51 => { b.hdma_src = (b.hdma_src & 0xFF) | (v.to_u16() << 8) }
+        0xFF52 => { b.hdma_src = (b.hdma_src & 0xFF00) | (v & 0xF0).to_u16() }
+        0xFF53 => { b.hdma_dst = (b.hdma_dst & 0xFF) | (v.to_u16() << 8) }
+        0xFF54 => { b.hdma_dst = (b.hdma_dst & 0xFF00) | (v & 0xF0).to_u16() }
+        0xFF55 => { ppu_sync(mut b, rom); hdma_write(mut b, v) }
+        0xFF56 => { b.rp = v & 0xC1 }
+        0xFF68 => { b.ppu.bcps = v & 0xBF }
+        0xFF69 => { cram_write(mut b, rom, 0, v) }
+        0xFF6A => { b.ppu.ocps = v & 0xBF }
+        0xFF6B => { cram_write(mut b, rom, 1, v) }
+        0xFF6C => { b.opri = v & 1 }
+        0xFF70 => { b.svbk = v & 7; b.wbank = if b.svbk == 0 { 1 } else { b.svbk } }
+        0xFF74 => { b.ff74 = v }
+        _ => {}
+    }
+}

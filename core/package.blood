@@ -1,0 +1,1 @@
+Package { name: "bloodygb", caps: [], ffi: Ffi { symbols: ["gb_*"] } }
