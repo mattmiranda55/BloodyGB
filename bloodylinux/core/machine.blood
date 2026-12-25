@@ -1,0 +1,133 @@
+/// The main loop, and the functions the host calls.
+namespace bloodylinux
+
+@repr(C)
+pub struct Machine { cpu: Cpu, board: Board }
+
+/// What `bl_run` returns.
+const RAN: u32 = 0
+const ASLEEP: u32 = 1
+const OFF: u32 = 2
+const RESTART: u32 = 3
+
+/// Take an interrupt if one is due.
+fn interrupt(mut c: Cpu, b: Board) {
+    let due = pending(c, b)
+    if due == 0 { return }
+    c.waiting = 0
+    if c.level == 3 && (c.status & MIE) == 0 { return }
+    let which: u32 = if (due & 0x800) != 0 { 11 } else if (due & 8) != 0 { 3 } else { 7 }
+    let pc = c.pc
+    trap(mut c, 0x80000000 | which, 0, pc)
+}
+
+/// How many instructions until the timer reaches `compare`, but at most `most`.
+@overflow(wrap)
+fn until_timer(b: Board, most: u32) -> u32 {
+    if b.compare <= b.time { return most }
+    let gap = b.compare - b.time
+    if gap >= 0x100000000 { return most }
+    let n = ((gap << 16) - b.part + b.step.to_u64() - 1) / b.step.to_u64()
+    if n < most.to_u64() { n.to_u32() } else { most }
+}
+
+@export("bl_size") pub fn size() -> u32 { std.mem.size_of<Machine>().to_u32() }
+
+/// Switch on. The host has put the kernel at the start of `ram` and the device tree at `tree`.
+/// The date is given in milliseconds since 1970, in two halves.
+@export("bl_reset") @overflow(wrap)
+pub fn reset(mut m: Machine, tree: u32, date: u32, date_high: u32) {
+    for i in 0..32u64 { m.cpu.r[i] = 0; m.board.priority[i] = 0 }
+    for i in 0..SLOTS.to_u64() { m.cpu.known[i].at = EMPTY }
+    m.cpu.pc = RAM
+    m.cpu.level = 3
+    m.cpu.waiting = 0
+    m.cpu.status = 0
+    m.cpu.ie = 0
+    m.cpu.tvec = 0
+    m.cpu.counteren = 0
+    m.cpu.reserved = NOTHING
+    m.cpu.count = 0
+    m.cpu.cycle_off = 0
+    m.cpu.instret_off = 0
+    m.cpu.r[11] = tree
+    m.board.time = 0
+    m.board.part = 0
+    m.board.step = 6554
+    m.board.compare = 0xFFFFFFFFFFFFFFFF
+    m.board.soft = 0
+    m.board.enabled = 0
+    m.board.threshold = 0
+    m.board.claimed = 0
+    m.board.power = 0
+    m.board.epoch = (date.to_u64() | (date_high.to_u64() << 32)) * 1000000
+    m.board.ier = 0
+    m.board.lcr = 0
+    m.board.mcr = 0
+    m.board.fcr = 0
+    m.board.idle = 0
+    m.board.rx_n = 0
+    m.board.tx_n = 0
+}
+
+/// Run up to `most` instructions. The clock moves to `now` (in steps of 0.1 microseconds, two halves)
+/// unless it is already past it, and from there by `step` 65536ths of a step for each instruction.
+@export("bl_run") @overflow(wrap)
+pub fn run(mut m: Machine, mut ram: [u8], now: u32, now_high: u32, step: u32, most: u32) -> u32 {
+    let t = now.to_u64() | (now_high.to_u64() << 32)
+    if t > m.board.time { m.board.time = t; m.board.part = 0 }
+    m.board.step = if step == 0 { 1 } else { step }
+    let left = most
+    loop {
+        if m.board.power != 0 { return if m.board.power == 1 { OFF } else { RESTART } }
+        interrupt(mut m.cpu, m.board)
+        if m.cpu.waiting != 0 { return ASLEEP }
+        if left == 0 || m.board.tx_n >= TX - 64 { return RAN }
+        let want = until_timer(m.board, left)
+        let n = burst(mut m.cpu, mut m.board, mut ram, want)
+        left = left - n
+        m.cpu.count = m.cpu.count + n.to_u64()
+        let part = m.board.part + n.to_u64() * m.board.step.to_u64()
+        m.board.time = m.board.time + (part >> 16)
+        m.board.part = part & 0xFFFF
+    }
+}
+
+/// Send bytes to the serial port; returns how many fitted.
+@export("bl_input")
+pub fn input(mut m: Machine, bytes: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..bytes.len() { if !receive(mut m.board, bytes[i].to_u32()) { break }; n = n + 1 }
+    n
+}
+/// Collect what the serial port has sent.
+@export("bl_output")
+pub fn output(mut m: Machine, mut out: [u8]) -> u32 {
+    let n = m.board.tx_n
+    if out.len() < TX.to_u64() { return 0 }
+    for i in 0..n.to_u64() { out[i] = m.board.tx[i] }
+    m.board.tx_n = 0
+    n
+}
+/// 0-31 registers, 32 PC, 33 mode, 34 asleep, 35 mstatus, 36 mepc, 37 mcause, 38 mtval, 39 instructions
+/// and 40 their upper half, 41 the clock and 42 its upper half, 43 and 44 when the timer rings.
+@export("bl_info")
+pub fn info(m: Machine, what: u32) -> u32 {
+    if what < 32 { return m.cpu.r[what.to_u64()] }
+    match what {
+        32 => m.cpu.pc
+        33 => m.cpu.level
+        34 => m.cpu.waiting
+        35 => m.cpu.status
+        36 => m.cpu.epc
+        37 => m.cpu.cause
+        38 => m.cpu.tval
+        39 => (m.cpu.count & 0xFFFFFFFF).to_u32()
+        40 => (m.cpu.count >> 32).to_u32()
+        41 => (m.board.time & 0xFFFFFFFF).to_u32()
+        42 => (m.board.time >> 32).to_u32()
+        43 => (m.board.compare & 0xFFFFFFFF).to_u32()
+        44 => (m.board.compare >> 32).to_u32()
+        _ => 0
+    }
+}

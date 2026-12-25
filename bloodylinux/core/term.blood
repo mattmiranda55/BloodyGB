@@ -1,0 +1,389 @@
+/// The screen on the other end of the serial cable: a VT100 with colours, close enough to xterm for
+/// vi, top and less. The host feeds it bytes and draws the rows that changed.
+///
+/// A cell is two words: the character, and its look: bits 0-8 text colour and 9-17 background (0 for
+/// the usual one, else a palette number plus 1), 18 bold, 19 dim, 20 underlined, 21 swapped.
+namespace bloodylinux
+
+const COLS: u32 = 240
+const ROWS: u32 = 100
+/// Lines kept after they scroll off the top.
+const PAST: u32 = 1000
+
+const PLAIN: u32 = 0
+const ESCAPE: u32 = 1
+const CONTROL: u32 = 2
+/// Text up to a bell or ESC \, all of it ignored.
+const TITLE: u32 = 3
+/// One more character to ignore.
+const SKIP: u32 = 4
+
+@repr(C)
+pub struct Term {
+    cols: u32, rows: u32, x: u32, y: u32,
+    /// The last column has been written, so the next character goes on the next line.
+    full: u32,
+    top: u32, bottom: u32, look: u32,
+    saved_x: u32, saved_y: u32, saved_look: u32,
+    /// The normal screen's cursor while a program has the other screen.
+    main_x: u32, main_y: u32, main_look: u32, other: u32,
+    hidden: u32, arrows: u32, no_wrap: u32, origin: u32, insert: u32,
+    state: u32, mark: u32, count: u32, number: [u32; 16],
+    /// UTF-8 in progress: value and bytes to go.
+    code: u32, more: u32, last: u32,
+    reply_n: u32, reply: [u8; 64],
+    past_at: u32, past_n: u32, past_new: u32,
+    changed: [u32; 100],
+    text: [u32; 24000], style: [u32; 24000],
+    main_text: [u32; 24000], main_style: [u32; 24000],
+    past_text: [u32; 240000], past_style: [u32; 240000],
+}
+
+@inline(always)
+fn cell(x: u32, y: u32) -> u64 { (y * COLS + x).to_u64() }
+/// Blanks take the current background, and nothing else.
+@inline(always)
+fn blank(t: Term) -> u32 { t.look & 0x3FE00 }
+
+fn erase(mut t: Term, y: u32, from: u32, to: u32) {
+    if y >= ROWS { return }
+    let look = blank(t)
+    let x = from
+    while x < to && x < COLS { t.text[cell(x, y)] = 32; t.style[cell(x, y)] = look; x = x + 1 }
+    t.changed[y.to_u64()] = 1
+}
+fn copy_row(mut t: Term, to: u32, from: u32) {
+    for x in 0..t.cols { t.text[cell(x, to)] = t.text[cell(x, from)]; t.style[cell(x, to)] = t.style[cell(x, from)] }
+    t.changed[to.to_u64()] = 1
+}
+/// Move the lines from `top` to the bottom of the scrolling part up, or down.
+fn scroll_up(mut t: Term, top: u32, lines: u32) {
+    let n = if lines > t.bottom + 1 - top { t.bottom + 1 - top } else { lines }
+    if top == 0 && t.other == 0 {
+        for k in 0..n {
+            let at = (t.past_at * COLS).to_u64()
+            for x in 0..COLS.to_u64() {
+                let used = x < t.cols.to_u64()
+                t.past_text[at + x] = if used { t.text[(k * COLS).to_u64() + x] } else { 32 }
+                t.past_style[at + x] = if used { t.style[(k * COLS).to_u64() + x] } else { 0 }
+            }
+            t.past_at = if t.past_at + 1 == PAST { 0 } else { t.past_at + 1 }
+            if t.past_n < PAST { t.past_n = t.past_n + 1 }
+            t.past_new = t.past_new + 1
+        }
+    }
+    let y = top
+    while y <= t.bottom { if y + n <= t.bottom { copy_row(mut t, y, y + n) } else { erase(mut t, y, 0, t.cols) }; y = y + 1 }
+}
+fn scroll_down(mut t: Term, top: u32, lines: u32) {
+    let n = if lines > t.bottom + 1 - top { t.bottom + 1 - top } else { lines }
+    let y = t.bottom + 1
+    while y > top { y = y - 1; if y >= top + n { copy_row(mut t, y, y - n) } else { erase(mut t, y, 0, t.cols) } }
+}
+fn line_feed(mut t: Term) {
+    if t.y == t.bottom { scroll_up(mut t, t.top, 1) } else if t.y + 1 < t.rows { t.y = t.y + 1 }
+}
+
+fn show(mut t: Term, ch: u32) {
+    if t.full != 0 && t.no_wrap == 0 { t.x = 0; line_feed(mut t) }
+    t.full = 0
+    if t.insert != 0 { shift_right(mut t, 1) }
+    t.text[cell(t.x, t.y)] = ch
+    t.style[cell(t.x, t.y)] = t.look
+    t.changed[t.y.to_u64()] = 1
+    t.last = ch
+    if t.x + 1 < t.cols { t.x = t.x + 1 } else { t.full = 1 }
+}
+fn shift_right(mut t: Term, n: u32) {
+    let x = t.cols
+    while x > t.x + n { x = x - 1; t.text[cell(x, t.y)] = t.text[cell(x - n, t.y)]; t.style[cell(x, t.y)] = t.style[cell(x - n, t.y)] }
+    erase(mut t, t.y, t.x, if t.x + n < t.cols { t.x + n } else { t.cols })
+}
+fn shift_left(mut t: Term, n: u32) {
+    let x = t.x
+    while x + n < t.cols { t.text[cell(x, t.y)] = t.text[cell(x + n, t.y)]; t.style[cell(x, t.y)] = t.style[cell(x + n, t.y)]; x = x + 1 }
+    erase(mut t, t.y, x, t.cols)
+}
+
+fn go(mut t: Term, x: u32, y: u32) {
+    t.x = if x < t.cols { x } else { t.cols - 1 }
+    t.y = if y < t.rows { y } else { t.rows - 1 }
+    t.full = 0
+}
+/// Up and down stop at the edge of the part that scrolls, unless they start beyond it.
+fn go_up(mut t: Term, x: u32, n: u32) {
+    let high = if t.y >= t.top { t.top } else { 0 }
+    go(mut t, x, if t.y >= high + n { t.y - n } else { high })
+}
+fn go_down(mut t: Term, x: u32, n: u32) {
+    let low = if t.y <= t.bottom { t.bottom } else { t.rows - 1 }
+    go(mut t, x, if t.y + n < low { t.y + n } else { low })
+}
+/// The line a program calls `n`, which can count from the top of the part that scrolls.
+fn line_of(t: Term, n: u32) -> u32 {
+    if t.origin == 0 { n - 1 } else if n - 1 + t.top > t.bottom { t.bottom } else { n - 1 + t.top }
+}
+fn save(mut t: Term) { t.saved_x = t.x; t.saved_y = t.y; t.saved_look = t.look }
+fn restore(mut t: Term) { go(mut t, t.saved_x, t.saved_y); t.look = t.saved_look }
+fn say(mut t: Term, c: u32) { if t.reply_n < 64 { t.reply[t.reply_n.to_u64()] = c.to_u8(); t.reply_n = t.reply_n + 1 } }
+fn say_number(mut t: Term, n: u32) { if n > 9 { say_number(mut t, n / 10) }; say(mut t, 48 + n % 10) }
+
+/// Swap to the other screen, which has no past, or back.
+fn other_screen(mut t: Term, on: bool) {
+    if on == (t.other != 0) { return }
+    if on {
+        for i in 0..24000u64 { t.main_text[i] = t.text[i]; t.main_style[i] = t.style[i] }
+        t.main_x = t.x
+        t.main_y = t.y
+        t.main_look = t.look
+        save(mut t)
+        t.other = 1
+        for y in 0..t.rows { erase(mut t, y, 0, COLS) }
+    } else {
+        for i in 0..24000u64 { t.text[i] = t.main_text[i]; t.style[i] = t.main_style[i] }
+        t.other = 0
+        go(mut t, t.main_x, t.main_y)
+        t.look = t.main_look
+        save(mut t)
+        for y in 0..t.rows { t.changed[y.to_u64()] = 1 }
+    }
+}
+fn mode(mut t: Term, on: bool) {
+    let v: u32 = if on { 1 } else { 0 }
+    for i in 0..t.count.to_u64() {
+        let n = t.number[i]
+        if t.mark == 63 {
+            match n {
+                1 => { t.arrows = v }
+                6 => { t.origin = v; go(mut t, 0, if on { t.top } else { 0 }) }
+                7 => { t.no_wrap = 1 - v }
+                25 => { t.hidden = 1 - v }
+                47 | 1047 | 1049 => { other_screen(mut t, on) }
+                _ => {}
+            }
+        } else if n == 4 { t.insert = v }
+    }
+}
+
+/// A colour from 24 bits: the nearest in the 6 by 6 by 6 cube.
+fn cube(r: u32, g: u32, b: u32) -> u32 { 16 + ((r & 255) * 5 + 127) / 255 * 36 + ((g & 255) * 5 + 127) / 255 * 6 + ((b & 255) * 5 + 127) / 255 }
+fn looks(mut t: Term) {
+    let i: u64 = 0
+    let n = t.count.to_u64()
+    while i < n {
+        let p = t.number[i]
+        i = i + 1
+        if p == 0 { t.look = 0 }
+        else if p == 1 { t.look = t.look | 0x40000 }
+        else if p == 2 { t.look = t.look | 0x80000 }
+        else if p == 4 { t.look = t.look | 0x100000 }
+        else if p == 7 { t.look = t.look | 0x200000 }
+        else if p == 22 { t.look = t.look & ~0xC0000u32 }
+        else if p == 24 { t.look = t.look & ~0x100000u32 }
+        else if p == 27 { t.look = t.look & ~0x200000u32 }
+        else if p == 38 || p == 48 {
+            let c: u32 = 0
+            if i + 1 < n && t.number[i] == 5 { c = (t.number[i + 1] & 255) + 1; i = i + 2 }
+            else if i + 3 < n && t.number[i] == 2 { c = cube(t.number[i + 1], t.number[i + 2], t.number[i + 3]) + 1; i = i + 4 }
+            else { i = n }
+            if p == 38 { t.look = (t.look & ~0x1FFu32) | c } else { t.look = (t.look & ~0x3FE00u32) | (c << 9) }
+        }
+        else if p >= 30 && p < 38 { t.look = (t.look & ~0x1FFu32) | (p - 29) }
+        else if p == 39 { t.look = t.look & ~0x1FFu32 }
+        else if p >= 40 && p < 48 { t.look = (t.look & ~0x3FE00u32) | ((p - 39) << 9) }
+        else if p == 49 { t.look = t.look & ~0x3FE00u32 }
+        else if p >= 90 && p < 98 { t.look = (t.look & ~0x1FFu32) | (p - 81) }
+        else if p >= 100 && p < 108 { t.look = (t.look & ~0x3FE00u32) | ((p - 91) << 9) }
+    }
+}
+
+/// The end of a control sequence: ESC [ numbers, then this letter.
+fn control(mut t: Term, ch: u32) {
+    let first = t.number[0]
+    let n = if first == 0 { 1 } else if first > 9999 { 9999 } else { first }
+    let second = if t.count > 1 { t.number[1] } else { 0 }
+    if t.mark != 0 && ch != 104 && ch != 108 { return }
+    // From the cursor's line down, for inserting and deleting lines.
+    let inside = t.y >= t.top && t.y <= t.bottom
+    match ch {
+        0x40 => { shift_right(mut t, n) }
+        0x41 => { go_up(mut t, t.x, n) }
+        0x42 => { go_down(mut t, t.x, n) }
+        0x65 => { go(mut t, t.x, t.y + n) }
+        0x43 | 0x61 => { go(mut t, t.x + n, t.y) }
+        0x44 => { go(mut t, if t.x > n { t.x - n } else { 0 }, t.y) }
+        0x45 => { go_down(mut t, 0, n) }
+        0x46 => { go_up(mut t, 0, n) }
+        0x47 | 0x60 => { go(mut t, n - 1, t.y) }
+        0x48 | 0x66 => { go(mut t, if second == 0 { 0 } else if second > 9999 { 9999 } else { second - 1 }, line_of(t, n)) }
+        0x64 => { go(mut t, t.x, line_of(t, n)) }
+        0x4A => {
+            if first == 0 { erase(mut t, t.y, t.x, COLS); let y = t.y + 1; while y < t.rows { erase(mut t, y, 0, COLS); y = y + 1 } }
+            else if first == 1 { for y in 0..t.y { erase(mut t, y, 0, COLS) }; erase(mut t, t.y, 0, t.x + 1) }
+            else if first == 2 { for y in 0..t.rows { erase(mut t, y, 0, COLS) } }
+            else if first == 3 { t.past_n = 0; t.past_new = 0x80000000 }
+        }
+        0x4B => { erase(mut t, t.y, if first == 0 { t.x } else { 0 }, if first == 1 { t.x + 1 } else { COLS }) }
+        0x4C => { if inside { scroll_down(mut t, t.y, n); t.x = 0; t.full = 0 } }
+        0x4D => {
+            // Deleted lines are not history.
+            if inside { let was = t.other; t.other = 1; scroll_up(mut t, t.y, n); t.other = was; t.x = 0; t.full = 0 }
+        }
+        0x50 => { shift_left(mut t, n) }
+        0x53 => { scroll_up(mut t, t.top, n) }
+        0x54 => { scroll_down(mut t, t.top, n) }
+        0x58 => { erase(mut t, t.y, t.x, t.x + n) }
+        0x62 => { let c = t.last; let k = if n < 1000 { n } else { 1000 }; if c != 0 { for _i in 0..k { show(mut t, c) } } }
+        0x63 => { say(mut t, 27); say(mut t, 91); say(mut t, 63); say(mut t, 54); say(mut t, 99) }
+        0x68 => { mode(mut t, true) }
+        0x6C => { mode(mut t, false) }
+        0x6D => { looks(mut t) }
+        0x6E => {
+            if first == 6 { say(mut t, 27); say(mut t, 91); say_number(mut t, t.y + 1); say(mut t, 59); say_number(mut t, t.x + 1); say(mut t, 82) }
+            if first == 5 { say(mut t, 27); say(mut t, 91); say(mut t, 48); say(mut t, 110) }
+        }
+        0x72 => {
+            let low = if second == 0 || second > t.rows { t.rows } else { second }
+            if n < low { t.top = n - 1; t.bottom = low - 1; go(mut t, 0, if t.origin != 0 { t.top } else { 0 }) }
+        }
+        0x73 => { save(mut t) }
+        0x75 => { restore(mut t) }
+        _ => {}
+    }
+}
+
+fn escape(mut t: Term, ch: u32) {
+    t.state = PLAIN
+    match ch {
+        0x5B => { t.state = CONTROL; t.mark = 0; t.count = 1; for i in 0..16u64 { t.number[i] = 0 } }
+        0x5D | 0x50 | 0x5E | 0x5F | 0x58 => { t.state = TITLE }
+        0x28 | 0x29 | 0x2A | 0x2B | 0x23 | 0x20 | 0x25 => { t.state = SKIP }
+        0x37 => { save(mut t) }
+        0x38 => { restore(mut t) }
+        0x44 => { line_feed(mut t) }
+        0x45 => { t.x = 0; t.full = 0; line_feed(mut t) }
+        0x4D => { t.full = 0; if t.y == t.top { scroll_down(mut t, t.top, 1) } else if t.y > 0 { t.y = t.y - 1 } }
+        0x63 => { clear(mut t) }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn take(mut t: Term, c: u32) {
+    if t.state == TITLE { if c == 7 { t.state = PLAIN } else if c == 27 { t.state = SKIP }; return }
+    if c < 32 {
+        t.more = 0
+        match c {
+            8 => { if t.x > 0 { t.x = t.x - 1 }; t.full = 0 }
+            9 => { go(mut t, (t.x | 7) + 1, t.y) }
+            10 | 11 | 12 => { t.full = 0; line_feed(mut t) }
+            13 => { t.x = 0; t.full = 0 }
+            24 | 26 => { t.state = PLAIN }
+            27 => { t.state = ESCAPE }
+            _ => {}
+        }
+        return
+    }
+    if t.state == PLAIN {
+        if c == 127 { return }
+        if c < 128 { t.more = 0; show(mut t, c); return }
+        if c >= 0xF8 { t.more = 0; show(mut t, 0xFFFD); return }
+        if c >= 0xC0 {
+            t.more = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else { 1 }
+            t.code = c & (0x3Fu32 >> t.more)
+        } else if t.more != 0 {
+            t.code = (t.code << 6) | (c & 0x3F)
+            t.more = t.more - 1
+            if t.more == 0 { let v = t.code; show(mut t, if v < 0xA0 || v > 0x10FFFF || (v >> 11) == 27 { 0xFFFD } else { v }) }
+        } else { show(mut t, 0xFFFD) }
+        return
+    }
+    if t.state == ESCAPE { escape(mut t, c); return }
+    if t.state == SKIP { t.state = PLAIN; return }
+    if c >= 48 && c < 58 {
+        let i = (t.count - 1).to_u64()
+        if i < 16 && t.number[i] < 100000 { t.number[i] = t.number[i] * 10 + c - 48 }
+    } else if c == 59 || c == 58 { if t.count < 16 { t.count = t.count + 1 } }
+    else if c >= 60 && c < 64 { t.mark = c }
+    else if c >= 64 { t.state = PLAIN; control(mut t, c) }
+}
+
+/// Everything back to the start, except the size and the past.
+fn clear(mut t: Term) {
+    t.x = 0
+    t.y = 0
+    t.full = 0
+    t.top = 0
+    t.bottom = t.rows - 1
+    t.look = 0
+    t.saved_x = 0
+    t.saved_y = 0
+    t.saved_look = 0
+    t.other = 0
+    t.hidden = 0
+    t.arrows = 0
+    t.no_wrap = 0
+    t.origin = 0
+    t.insert = 0
+    t.state = PLAIN
+    t.more = 0
+    t.last = 0
+    t.reply_n = 0
+    for y in 0..ROWS { erase(mut t, y, 0, COLS) }
+}
+
+@export("bl_term_size") pub fn term_size() -> u32 { std.mem.size_of<Term>().to_u32() }
+@export("bl_term_reset")
+pub fn term_reset(mut t: Term, cols: u32, rows: u32) {
+    t.cols = if cols < 8 { 8 } else if cols > COLS { COLS } else { cols }
+    t.rows = if rows < 4 { 4 } else if rows > ROWS { ROWS } else { rows }
+    t.past_at = 0
+    t.past_n = 0
+    t.past_new = 0
+    clear(mut t)
+}
+@export("bl_term_write")
+pub fn term_write(mut t: Term, bytes: [u8]) { for i in 0..bytes.len() { take(mut t, bytes[i].to_u32()) } }
+
+/// 0 cursor column, 1 cursor row, 2 cursor shown, 3 arrow keys in their other form, 4 lines in the
+/// past, 5 new ones since last asked, plus the top bit if the past was cleared before them, 6 columns, 7 rows.
+@export("bl_term_info")
+pub fn term_info(mut t: Term, what: u32) -> u32 {
+    match what {
+        0 => t.x
+        1 => t.y
+        2 => 1 - t.hidden
+        3 => t.arrows
+        4 => t.past_n
+        5 => { let n = t.past_new; t.past_new = 0; n }
+        6 => t.cols
+        7 => t.rows
+        _ => 0
+    }
+}
+/// Copy row `y` out, characters then looks. Returns 0 if it hasn't changed since last time, unless `always`.
+@export("bl_term_row")
+pub fn term_row(mut t: Term, y: u32, always: u32, mut out: [u32]) -> u32 {
+    if y >= t.rows || out.len() < 480 { return 0 }
+    if t.changed[y.to_u64()] == 0 && always == 0 { return 0 }
+    t.changed[y.to_u64()] = 0
+    for x in 0..COLS { out[x.to_u64()] = t.text[cell(x, y)]; out[(COLS + x).to_u64()] = t.style[cell(x, y)] }
+    1
+}
+/// The same for a line from the past, 0 being the newest.
+@export("bl_term_past")
+pub fn term_past(t: Term, back: u32, mut out: [u32]) -> u32 {
+    if back >= t.past_n || out.len() < 480 { return 0 }
+    let at = (((t.past_at + PAST - 1 - back) % PAST) * COLS).to_u64()
+    for x in 0..COLS.to_u64() { out[x] = t.past_text[at + x]; out[240 + x] = t.past_style[at + x] }
+    1
+}
+/// What the terminal answers when it is asked something, to send back down the line.
+@export("bl_term_reply")
+pub fn term_reply(mut t: Term, mut out: [u8]) -> u32 {
+    let n = t.reply_n
+    if out.len() < 64 { return 0 }
+    for i in 0..n.to_u64() { out[i] = t.reply[i] }
+    t.reply_n = 0
+    n
+}

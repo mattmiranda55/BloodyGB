@@ -1,0 +1,10 @@
+This is Linux 6.18 without a memory management unit, so programs share one address space.
+
+  ls /bin        everything that is installed, nearly all of it BusyBox
+  top            what is running (Q stops it)
+  dmesg | less   what the kernel said while starting
+  vi notes       edit this file (:q! leaves)
+  lua            the Lua language; mandel.lua, life.lua and snake.lua are here to try
+  reboot, poweroff
+
+Files live in memory. They last until the machine restarts, unless you save it on the page.

@@ -1,0 +1,189 @@
+/// What surrounds the processor, laid out like QEMU's `virt` board so the same kernel runs on both:
+///
+///   0x00100000  power off and restart
+///   0x00101000  clock with the date (Goldfish)
+///   0x02000000  timer and software interrupt (CLINT)
+///   0x0C000000  interrupt controller (PLIC)
+///   0x10000000  serial port (16550A)
+///   0x80000000  RAM
+namespace bloodylinux
+
+const SERIAL_LINE: u32 = 10
+const RX: u32 = 4096
+const TX: u32 = 65536
+
+@repr(C)
+pub struct Board {
+    /// The timer: 10 million steps a second. `step` is how far one instruction moves it, in 65536ths.
+    time: u64, compare: u64, part: u64, step: u32, soft: u32,
+    /// Interrupt controller.
+    priority: [u32; 32], enabled: u32, threshold: u32, claimed: u32,
+    /// Power: 0 running, 1 off, 2 restart.
+    power: u32,
+    /// Nanoseconds since 1970 when `time` was 0.
+    epoch: u64, date_high: u32,
+    /// Serial port. `idle` is set while "ready to send" is waiting to be reported.
+    ier: u32, lcr: u32, mcr: u32, fcr: u32, scr: u32, divisor: u32, idle: u32,
+    rx_at: u32, rx_n: u32, tx_n: u32,
+    rx: [u8; 4096], tx: [u8; 65536],
+}
+
+/// The time `n` instructions into the current burst.
+@inline(always) @overflow(wrap)
+fn time_at(b: Board, n: u32) -> u64 { b.time + ((b.part + n.to_u64() * b.step.to_u64()) >> 16) }
+
+@inline(always)
+fn io_has(at: u32) -> bool { at < 0x10000100 && (at >= 0x10000000 || (at >= 0x0C000000 && at < 0x0C400000) || (at >= 0x02000000 && at < 0x02010000) || (at >= 0x00100000 && at < 0x00102000)) }
+
+/// Interrupts asking for attention at the controller.
+@inline(always)
+fn asking(b: Board) -> u32 {
+    let serial = ((b.ier & 1) != 0 && b.rx_n != 0) || ((b.ier & 2) != 0 && b.idle != 0)
+    (if serial { 1u32 << SERIAL_LINE } else { 0 }) & ~b.claimed
+}
+/// The most important enabled one, or 0.
+fn best(b: Board) -> u32 {
+    let ask = asking(b) & b.enabled
+    let found: u32 = 0
+    let level = b.threshold
+    if ask != 0 {
+        for k in 1..32u32 {
+            if ((ask >> k) & 1) != 0 && b.priority[k.to_u64()] > level { found = k; level = b.priority[k.to_u64()] }
+        }
+    }
+    found
+}
+/// The processor's interrupt lines, as in `mip`: software 3, timer 7, external 11.
+fn lines(b: Board) -> u32 {
+    (if (b.soft & 1) != 0 { 0x8 } else { 0 }) | (if b.time >= b.compare { 0x80 } else { 0 }) | (if best(b) != 0 { 0x800 } else { 0 })
+}
+fn pending(c: Cpu, b: Board) -> u32 { lines(b) & c.ie }
+
+/// `f3` is the kind of load as RISC-V numbers them.
+@inline(never) @overflow(wrap)
+fn io_load(mut b: Board, at: u32, f3: u32, n: u32) -> u32 {
+    let v = if at >= 0x10000000 { serial_load(mut b, at & 7) } else { io_word(mut b, at & 0xFFFFFFFC, n) >> ((at & 3) * 8) }
+    match f3 {
+        0 => v.to_u8().to_i8().to_i32().to_u32()
+        1 => v.to_u16().to_i16().to_i32().to_u32()
+        4 => v & 0xFF
+        5 => v & 0xFFFF
+        _ => v
+    }
+}
+
+@overflow(wrap)
+fn io_word(mut b: Board, at: u32, n: u32) -> u32 {
+    if at >= 0x0C000000 {
+        let o = at - 0x0C000000
+        if o < 128 { return b.priority[(o >> 2).to_u64()] }
+        return match o {
+            0x1000 => asking(b)
+            0x2000 => b.enabled
+            0x200000 => b.threshold
+            0x200004 => { let k = best(b); if k != 0 { b.claimed = b.claimed | (1u32 << k) }; k }
+            _ => 0
+        }
+    }
+    match at {
+        0x00101000 => {
+            // Reading the low half also holds the high half still.
+            let t = b.epoch + time_at(b, n) * 100
+            b.date_high = (t >> 32).to_u32()
+            t.to_u32()
+        }
+        0x00101004 => b.date_high
+        0x02000000 => b.soft
+        0x02004000 => b.compare.to_u32()
+        0x02004004 => (b.compare >> 32).to_u32()
+        0x0200BFF8 => time_at(b, n).to_u32()
+        0x0200BFFC => (time_at(b, n) >> 32).to_u32()
+        _ => 0
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn io_store(mut b: Board, at: u32, v: u32) {
+    if at >= 0x10000000 { serial_store(mut b, at & 7, v & 0xFF); return }
+    if at >= 0x0C000000 {
+        let o = at - 0x0C000000
+        if o < 128 { b.priority[(o >> 2).to_u64()] = v & 7; return }
+        match o {
+            0x2000 => { b.enabled = v & 0xFFFFFFFE }
+            0x200000 => { b.threshold = v & 7 }
+            0x200004 => { b.claimed = b.claimed & ~(1u32 << (v & 31)) }
+            _ => {}
+        }
+        return
+    }
+    match at {
+        0x00100000 => {
+            if (v & 0xFFFF) == 0x5555 { b.power = 1 }
+            if (v & 0xFFFF) == 0x7777 { b.power = 2 }
+        }
+        0x02000000 => { b.soft = v & 1 }
+        0x02004000 => { b.compare = (b.compare & 0xFFFFFFFF00000000) | v.to_u64() }
+        0x02004004 => { b.compare = (b.compare & 0xFFFFFFFF) | (v.to_u64() << 32) }
+        _ => {}
+    }
+}
+
+fn serial_load(mut b: Board, at: u32) -> u32 {
+    if (b.lcr & 0x80) != 0 && at < 2 { return (b.divisor >> (at * 8)) & 0xFF }
+    match at {
+        0 => {
+            if b.rx_n == 0 { return 0 }
+            let v = b.rx[(b.rx_at & (RX - 1)).to_u64()].to_u32()
+            b.rx_at = (b.rx_at + 1) & (RX - 1)
+            b.rx_n = b.rx_n - 1
+            v
+        }
+        1 => b.ier
+        2 => {
+            let fifo: u32 = if (b.fcr & 1) != 0 { 0xC0 } else { 0 }
+            if (b.ier & 1) != 0 && b.rx_n != 0 { return fifo | 4 }
+            if (b.ier & 2) != 0 && b.idle != 0 { b.idle = 0; return fifo | 2 }
+            fifo | 1
+        }
+        3 => b.lcr
+        4 => b.mcr
+        // Sending takes no time, unless the host has stopped collecting.
+        5 => (if b.rx_n != 0 { 1 } else { 0 }) | (if b.tx_n < TX { 0x60 } else { 0 })
+        6 => {
+            // In loopback the outputs come back as inputs. Otherwise: carrier, and the other side is ready.
+            if (b.mcr & 0x10) != 0 { ((b.mcr & 1) << 5) | ((b.mcr & 2) << 3) | ((b.mcr & 12) << 4) } else { 0xB0 }
+        }
+        _ => b.scr
+    }
+}
+
+fn serial_store(mut b: Board, at: u32, v: u32) {
+    if (b.lcr & 0x80) != 0 && at < 2 {
+        b.divisor = if at == 0 { (b.divisor & 0xFF00) | v } else { (b.divisor & 0xFF) | (v << 8) }
+        return
+    }
+    match at {
+        0 => {
+            if (b.mcr & 0x10) != 0 { receive(mut b, v) }
+            else if b.tx_n < TX { b.tx[b.tx_n.to_u64()] = v.to_u8(); b.tx_n = b.tx_n + 1 }
+            b.idle = 1
+        }
+        1 => {
+            if (v & 2) != 0 && (b.ier & 2) == 0 { b.idle = 1 }
+            b.ier = v & 15
+        }
+        2 => { b.fcr = v; if (v & 2) != 0 { b.rx_n = 0 } }
+        3 => { b.lcr = v }
+        4 => { b.mcr = v & 31 }
+        7 => { b.scr = v }
+        _ => {}
+    }
+}
+
+/// A byte arrives. False if there's no room for it.
+fn receive(mut b: Board, v: u32) -> bool {
+    if b.rx_n >= RX { return false }
+    b.rx[((b.rx_at + b.rx_n) & (RX - 1)).to_u64()] = v.to_u8()
+    b.rx_n = b.rx_n + 1
+    true
+}

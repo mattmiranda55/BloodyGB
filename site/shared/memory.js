@@ -1,11 +1,11 @@
-// The live memory and register view.
+// The live memory and register view. A machine that can't answer `peek` right away gets told what to `want`.
 const $ = (id) => document.getElementById(id);
 export const hex = (n, w) => (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
 
 export function memoryView({ start, last, digits, registers }) {
   let at = start, before = [], beforeAt = -1, machine;
   function draw(m) {
-    machine = m; $("regs").innerHTML = registers(m);
+    machine = m; m.want?.(at); $("regs").innerHTML = registers(m);
     const now = []; let out = "";
     for (let r = 0; r < 16; r++) {
       let line = "", text = "";

@@ -1,0 +1,123 @@
+/// Instructions taken apart once and remembered, so that running them again is quick.
+namespace bloodylinux
+
+const SLOTS: u32 = 65536
+/// Marks a slot as empty. No instruction is at an odd address.
+const EMPTY: u32 = 1
+
+/// One remembered instruction: where it is, which operation, registers (result, first and second operand
+/// in a byte each) and the constant: an immediate, the address to jump to, or for `RARE` the instruction.
+@repr(C)
+pub struct Known { at: u32, op: u32, value: u32, regs: u32 }
+
+const LB: u32 = 0
+const LH: u32 = 1
+const LW: u32 = 2
+const LBU: u32 = 3
+const LHU: u32 = 4
+const SB: u32 = 5
+const SH: u32 = 6
+const SW: u32 = 7
+const ADDI: u32 = 8
+const SLTI: u32 = 9
+const SLTIU: u32 = 10
+const XORI: u32 = 11
+const ORI: u32 = 12
+const ANDI: u32 = 13
+const SLLI: u32 = 14
+const SRLI: u32 = 15
+const SRAI: u32 = 16
+const CONST: u32 = 17
+const ADD: u32 = 18
+const SUB: u32 = 19
+const SLL: u32 = 20
+const SLT: u32 = 21
+const SLTU: u32 = 22
+const XOR: u32 = 23
+const SRL: u32 = 24
+const SRA: u32 = 25
+const OR: u32 = 26
+const AND: u32 = 27
+const MUL: u32 = 28
+const MULH: u32 = 29
+const MULHSU: u32 = 30
+const MULHU: u32 = 31
+const DIV: u32 = 32
+const DIVU: u32 = 33
+const REM: u32 = 34
+const REMU: u32 = 35
+const BEQ: u32 = 36
+const BNE: u32 = 37
+const BLT: u32 = 38
+const BGE: u32 = 39
+const BLTU: u32 = 40
+const BGEU: u32 = 41
+const JAL: u32 = 42
+const JALR: u32 = 43
+const RARE: u32 = 44
+/// No such instruction.
+const ILL: u32 = 45
+
+@inline(always)
+fn slot(pc: u32) -> u64 { ((pc >> 2) & (SLOTS - 1)).to_u64() }
+@inline(always)
+fn reg(c: Cpu, i: u32) -> u32 { c.r[(i & 63).to_u64()] }
+@inline(always)
+fn put(mut c: Cpu, i: u32, v: u32) { c.r[(i & 63).to_u64()] = v }
+
+/// Fetch and take apart the instruction at `pc`. False if that ended in a trap.
+@inline(never) @overflow(wrap)
+fn decode(mut c: Cpu, ram: [u8], pc: u32, last: u32) -> bool {
+    let at = pc - RAM
+    if at > last { trap(mut c, FETCH_FAULT, pc, pc); return false }
+    let i = std.bytes.load_u32_le(ram, at.to_u64())
+    let f3 = (i >> 12) & 7
+    let f7 = i >> 25
+    let op = RARE
+    let value = i
+    match i & 0x7F {
+        0x37 => { op = CONST; value = i & 0xFFFFF000 }
+        0x17 => { op = CONST; value = pc + (i & 0xFFFFF000) }
+        0x6F => { let to = pc + imm_j(i); if (to & 3) == 0 { op = JAL; value = to } }
+        0x67 => { if f3 == 0 { op = JALR; value = imm_i(i) } }
+        0x63 => {
+            let to = pc + imm_b(i)
+            if (to & 3) == 0 || f3 == 2 || f3 == 3 {
+                op = match f3 { 0 => BEQ, 1 => BNE, 4 => BLT, 5 => BGE, 6 => BLTU, 7 => BGEU, _ => ILL }
+                value = to
+            }
+        }
+        0x03 => {
+            op = match f3 { 0 => LB, 1 => LH, 2 => LW, 4 => LBU, 5 => LHU, _ => ILL }
+            value = imm_i(i)
+        }
+        0x23 => {
+            op = match f3 { 0 => SB, 1 => SH, 2 => SW, _ => ILL }
+            value = imm_s(i)
+        }
+        0x13 => {
+            op = match f3 {
+                0 => ADDI, 2 => SLTI, 3 => SLTIU, 4 => XORI, 6 => ORI, 7 => ANDI
+                1 => if f7 == 0 { SLLI } else { ILL }
+                _ => if f7 == 0 { SRLI } else if f7 == 32 { SRAI } else { ILL }
+            }
+            value = imm_i(i)
+        }
+        0x33 => {
+            if f7 == 0 { op = match f3 { 0 => ADD, 1 => SLL, 2 => SLT, 3 => SLTU, 4 => XOR, 5 => SRL, 6 => OR, _ => AND } }
+            else if f7 == 1 { op = MUL + f3 }
+            else if f7 == 32 && f3 == 0 { op = SUB }
+            else if f7 == 32 && f3 == 5 { op = SRA }
+            else { op = ILL }
+        }
+        _ => {}
+    }
+    if op == ILL { trap(mut c, ILLEGAL, i, pc); return false }
+    let rd = (i >> 7) & 31
+    let e = slot(pc)
+    c.known[e].at = pc
+    c.known[e].op = op
+    c.known[e].value = value
+    c.known[e].regs = (if rd == 0 { 32 } else { rd }) | (((i >> 15) & 31) << 8) | (((i >> 20) & 31) << 16)
+    true
+}

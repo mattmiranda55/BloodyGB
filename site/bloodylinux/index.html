@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>BloodyLinux: Linux on a computer written in Blood</title>
+<meta name="description" content="Linux booting in your browser, on a RISC-V computer written in Blood.">
+<meta name="theme-color" content="#0c0c0c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../shared/fonts/openmono-regular-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../shared/style.css">
+</head>
+<body style="--w:80;--h:58;--wide:768px">
+<svg width="0" height="0" aria-hidden="true" class="defs">
+  <filter id="stamp" x="-5%" y="-20%" width="110%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".045 .11" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="7"/></filter>
+  <filter id="worn" x="-3%" y="-5%" width="106%" height="110%"><feTurbulence type="fractalNoise" baseFrequency=".035" numOctaves="4" seed="3"/><feDisplacementMap in="SourceGraphic" scale="6"/></filter>
+</svg>
+
+<nav><a href="../">all machines</a></nav>
+<header>
+  <h1 aria-label="BloodyLinux"><svg viewBox="0 0 38 56" aria-hidden="true"><path d="M19 1C22 9 38 23 38 37a19 19 0 0 1-38 0C0 23 16 9 19 1Z" fill="currentColor"/><path d="M9 29l8 6.500-8 6.500" fill="none" stroke="#0c0c0c" stroke-width="4"/><path d="M19 43h10" stroke="#0c0c0c" stroke-width="4"/></svg><span aria-hidden="true">BLOODYLINUX</span></h1>
+  <p class="lead"><mark>REAL LINUX</mark> on a computer written in <a href="https://blood-lang.org">Blood</a>, <br>booting in your browser.</p>
+</header>
+
+<main>
+<section id="play" class="play">
+  <div class="console" id="console">
+    <div class="bezel">
+      <div id="terminal" class="terminal"><pre class="past"></pre><pre class="live"></pre></div>
+      <textarea aria-label="Terminal. Shift and Tab leaves it." autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" rows="1"></textarea>
+      <button id="start" class="start" type="button" disabled><span id="start-label">LOADING</span></button>
+      <p id="toast" class="toast" role="status" aria-live="polite"></p>
+    </div>
+    <div class="soft" id="soft"><button type="button" data-k="Escape">esc</button><button type="button" data-k="Tab">tab</button><button type="button" id="ctrl" aria-pressed="false">ctrl</button><button type="button" data-k="ArrowLeft" aria-label="left">←</button><button type="button" data-k="ArrowDown" aria-label="down">↓</button><button type="button" data-k="ArrowUp" aria-label="up">↑</button><button type="button" data-k="ArrowRight" aria-label="right">→</button></div>
+    <div class="bar">
+      <button id="pause" type="button" aria-pressed="false">pause</button>
+      <button id="restart" type="button">restart</button>
+      <button id="save" type="button">save</button>
+      <button id="load" type="button" disabled>load</button>
+      <button id="full" type="button">full screen</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="tabs" role="tablist" aria-label="Tools">
+      <button role="tab" id="t-machine" aria-controls="p-machine" aria-selected="true">machine</button>
+      <button role="tab" id="t-memory" aria-controls="p-memory" aria-selected="false" tabindex="-1">memory</button>
+    </div>
+    <div role="tabpanel" id="p-machine" aria-labelledby="t-machine">
+      <dl class="facts"><dt>state</dt><dd id="state">off</dd><dt>up</dt><dd id="up">0:00</dd><dt>speed</dt><dd id="rate">?</dd><dt>busy</dt><dd id="busy">?</dd><dt>ran</dt><dd id="ran">0 instructions</dd><dt>memory</dt><dd>64 MB</dd></dl>
+      <h3>try</h3>
+      <p class="row try" id="try"><button type="button">lua mandel.lua</button><button type="button">lua life.lua</button><button type="button">lua snake.lua</button><button type="button">top</button><button type="button">vi notes</button><button type="button">cat /proc/cpuinfo</button><button type="button">dmesg | less</button></p>
+      <p class="quiet note">Files are kept in the machine's memory. Save keeps the whole machine in this browser, running programs and all.</p>
+    </div>
+    <div role="tabpanel" id="p-memory" aria-labelledby="t-memory" hidden>
+      <pre id="regs" class="regs four"></pre>
+      <p class="row" id="regions"><button type="button" data-at="80000000">kernel</button><button type="button" data-at="83FF0000">device tree</button>
+      <label>at <input id="at" value="80000000" maxlength="8" size="8" spellcheck="false" autocomplete="off"></label></p>
+      <pre id="hex" class="hex" tabindex="0" aria-label="Memory. Scroll to move."></pre>
+    </div>
+  </div>
+</section>
+
+<section id="tests" class="band">
+  <div class="rail"><h2><mark>ACCURATE</mark></h2><p>The official RISC-V tests for every feature this processor has.</p></div>
+  <div id="results" class="chart"></div>
+</section>
+
+<section id="speed" class="band">
+  <div class="rail"><h2><mark>FAST</mark></h2><p>How quick is it in this browser? This runs a sum in the machine flat out for two seconds.</p>
+  <p class="row"><button id="bench" type="button">measure</button></p></div>
+  <div class="gauge"><p class="big" id="bench-out">?</p><p id="bench-note" class="quiet">million instructions a second</p></div>
+</section>
+
+<section class="band">
+  <div class="rail"><h2><mark>BLOOD ALL THROUGH</mark></h2></div>
+  <div class="text">
+    <p>The 32-bit RISC-V processor, its timer, interrupt controller, clock and serial port are Blood. So is the terminal you type in. Together they are one <span id="size">small</span> WebAssembly file.</p>
+    <p>The kernel is Linux 6.18, not changed in any way and not aware of any of this. It finds a serial port, starts BusyBox, and gives you a shell. There is no memory management unit, no disk and no network.</p>
+    <p>The machine runs in the background, apart from the page, and sleeps when Linux does: an idle shell costs next to nothing.</p>
+    <p><a href="https://github.com/mattmiranda55/BloodyGB/tree/main/bloodylinux">Read the source</a></p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>Linux, BusyBox, uClibc-ng and Lua are the work of many people, under the GPL, LGPL and MIT licences. <a href="../THIRD-PARTY.txt">All credits and licences</a>, <a href="https://github.com/mattmiranda55/BloodyGB/tree/main/bloodylinux/image">how to build the same kernel from source</a>.</p>
+  <p>Not affiliated with the Linux Foundation or the Blood project. Linux is the registered trademark of Linus Torvalds.</p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

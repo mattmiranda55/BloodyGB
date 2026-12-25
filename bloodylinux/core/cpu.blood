@@ -1,0 +1,360 @@
+/// The processor: 32-bit RISC-V with multiplication and atomics (RV32IMA), machine and user mode.
+///
+/// `burst` runs instructions until `stop`, the first moment an interrupt could come. An instruction
+/// that might bring that moment forward ends the burst.
+namespace bloodylinux
+
+const RAM: u32 = 0x80000000
+
+/// Exception causes.
+const JUMP_ALIGN: u32 = 0
+const FETCH_FAULT: u32 = 1
+const ILLEGAL: u32 = 2
+const BREAK: u32 = 3
+const LOAD_ALIGN: u32 = 4
+const LOAD_FAULT: u32 = 5
+const STORE_ALIGN: u32 = 6
+const STORE_FAULT: u32 = 7
+const CALL_USER: u32 = 8
+const CALL_MACHINE: u32 = 11
+
+/// `mstatus` bits.
+const MIE: u32 = 0x8
+const MPIE: u32 = 0x80
+const MPP: u32 = 0x1800
+const MPRV: u32 = 0x20000
+const TW: u32 = 0x200000
+
+/// `reserved` when no address is.
+const NOTHING: u32 = 1
+
+@repr(C)
+pub struct Cpu {
+    /// The registers. A result for x0 goes to r[32], so r[0] stays zero.
+    r: [u32; 64], pc: u32,
+    /// 3 in machine mode, 0 in user mode.
+    level: u32,
+    /// Asleep until an interrupt (WFI).
+    waiting: u32,
+    status: u32, ie: u32, tvec: u32, scratch: u32, epc: u32, cause: u32, tval: u32, counteren: u32,
+    /// Address held by LR, for SC.
+    reserved: u32,
+    /// Instructions run before this burst, and what software has added to the two counters.
+    count: u64, cycle_off: u64, instret_off: u64,
+    known: [Known; 65536],
+}
+
+@inline(always) @overflow(wrap)
+fn sar(v: u32, n: u32) -> u32 { (v.to_i32() >> n.to_i32()).to_u32() }
+@inline(always)
+fn less(a: u32, b: u32) -> bool { a.to_i32() < b.to_i32() }
+@inline(always)
+fn one(b: bool) -> u32 { if b { 1 } else { 0 } }
+@inline(always) @overflow(wrap)
+fn wide(a: u32) -> i64 { a.to_i32().to_i64() }
+
+@inline(always)
+fn imm_i(i: u32) -> u32 { sar(i, 20) }
+@inline(always)
+fn imm_s(i: u32) -> u32 { (sar(i, 20) & 0xFFFFFFE0) | ((i >> 7) & 31) }
+@inline(always)
+fn imm_b(i: u32) -> u32 { (sar(i, 19) & 0xFFFFF000) | ((i << 4) & 0x800) | ((i >> 20) & 0x7E0) | ((i >> 7) & 0x1E) }
+@inline(always)
+fn imm_j(i: u32) -> u32 { (sar(i, 11) & 0xFFF00000) | (i & 0xFF000) | ((i >> 9) & 0x800) | ((i >> 20) & 0x7FE) }
+
+@inline(always)
+fn rs1(c: Cpu, i: u32) -> u32 { c.r[((i >> 15) & 31).to_u64()] }
+@inline(always)
+fn rs2(c: Cpu, i: u32) -> u32 { c.r[((i >> 20) & 31).to_u64()] }
+@inline(always)
+fn set(mut c: Cpu, i: u32, v: u32) { c.r[((i >> 7) & 31).to_u64()] = v; c.r[0] = 0 }
+
+/// Enter the machine-mode handler. `cause` has the top bit set for an interrupt.
+@inline(never) @overflow(wrap)
+fn trap(mut c: Cpu, cause: u32, tval: u32, pc: u32) {
+    c.cause = cause
+    c.tval = tval
+    c.epc = pc
+    c.status = (c.status & ~(MIE | MPIE | MPP)) | ((c.status & MIE) << 4) | (c.level << 11)
+    c.level = 3
+    c.waiting = 0
+    c.pc = (c.tvec & 0xFFFFFFFC) + (if (c.tvec & 1) != 0 && (cause >> 31) != 0 { (cause & 31) * 4 } else { 0 })
+}
+
+@inline(always) @overflow(wrap)
+fn div(a: u32, b: u32) -> u32 {
+    if b == 0 { return 0xFFFFFFFF }
+    if a == 0x80000000 && b == 0xFFFFFFFF { return a }
+    (a.to_i32() / b.to_i32()).to_u32()
+}
+@inline(always) @overflow(wrap)
+fn rem(a: u32, b: u32) -> u32 {
+    if b == 0 { return a }
+    if a == 0x80000000 && b == 0xFFFFFFFF { return 0 }
+    (a.to_i32() % b.to_i32()).to_u32()
+}
+
+/// Run up to `limit` instructions and return how many it was.
+@inline(never) @overflow(wrap)
+fn burst(mut c: Cpu, mut b: Board, mut ram: [u8], limit: u32) -> u32 {
+    let len = ram.len()
+    if len < 4096 { return limit }
+    let last = (len - 4).to_u32()
+    let stop = limit
+    let pc = c.pc
+    let n: u32 = 0
+    while n < stop {
+        n = n + 1
+        let e = slot(pc)
+        if c.known[e].at != pc { if !decode(mut c, ram, pc, last) { pc = c.pc; continue } }
+        let v = c.known[e].value
+        let regs = c.known[e].regs
+        let op = c.known[e].op
+        if op >= LB && op <= SW {
+            // Loads and stores share the address and the check that it is in RAM.
+            let to = reg(c, regs >> 8) + v
+            let o = to - RAM
+            if o <= last {
+                let at = o.to_u64()
+                match op {
+                    LB => { put(mut c, regs, ram[at].to_i8().to_i32().to_u32()) }
+                    LH => { put(mut c, regs, std.bytes.load_u16_le(ram, at).to_i16().to_i32().to_u32()) }
+                    LW => { put(mut c, regs, std.bytes.load_u32_le(ram, at)) }
+                    LBU => { put(mut c, regs, ram[at].to_u32()) }
+                    LHU => { put(mut c, regs, std.bytes.load_u16_le(ram, at).to_u32()) }
+                    SB => { ram[at] = reg(c, regs >> 16).to_u8() }
+                    SH => { std.bytes.store_u16_le_slice(mut ram, at, reg(c, regs >> 16).to_u16()) }
+                    _ => { std.bytes.store_u32_le_slice(mut ram, at, reg(c, regs >> 16)) }
+                }
+                pc = pc + 4
+            } else if op < SB {
+                if io_has(to) {
+                    let got = io_load(mut b, to, if op > LW { op - LB + 1 } else { op - LB }, n)
+                    put(mut c, regs, got)
+                    pc = pc + 4
+                } else { trap(mut c, LOAD_FAULT, to, pc); pc = c.pc }
+            } else if io_has(to) { io_store(mut b, to, reg(c, regs >> 16)); stop = n; pc = pc + 4 }
+            else { trap(mut c, STORE_FAULT, to, pc); pc = c.pc }
+            continue
+        }
+        let x = reg(c, regs >> 8)
+        let y = reg(c, regs >> 16)
+        let next = pc + 4
+        match op {
+            ADDI => { put(mut c, regs, x + v) }
+            SLTI => { put(mut c, regs, one(less(x, v))) }
+            SLTIU => { put(mut c, regs, one(x < v)) }
+            XORI => { put(mut c, regs, x ^ v) }
+            ORI => { put(mut c, regs, x | v) }
+            ANDI => { put(mut c, regs, x & v) }
+            SLLI => { put(mut c, regs, x << (v & 31)) }
+            SRLI => { put(mut c, regs, x >> (v & 31)) }
+            SRAI => { put(mut c, regs, sar(x, v & 31)) }
+            CONST => { put(mut c, regs, v) }
+            ADD => { put(mut c, regs, x + y) }
+            SUB => { put(mut c, regs, x - y) }
+            SLL => { put(mut c, regs, x << (y & 31)) }
+            SLT => { put(mut c, regs, one(less(x, y))) }
+            SLTU => { put(mut c, regs, one(x < y)) }
+            XOR => { put(mut c, regs, x ^ y) }
+            SRL => { put(mut c, regs, x >> (y & 31)) }
+            SRA => { put(mut c, regs, sar(x, y & 31)) }
+            OR => { put(mut c, regs, x | y) }
+            AND => { put(mut c, regs, x & y) }
+            MUL => { put(mut c, regs, x * y) }
+            MULH => { put(mut c, regs, ((wide(x) * wide(y)) >> 32).to_u32()) }
+            MULHSU => { put(mut c, regs, ((wide(x) * y.to_i64()) >> 32).to_u32()) }
+            MULHU => { put(mut c, regs, ((x.to_u64() * y.to_u64()) >> 32).to_u32()) }
+            DIV => { put(mut c, regs, div(x, y)) }
+            DIVU => { put(mut c, regs, if y == 0 { 0xFFFFFFFF } else { x / y }) }
+            REM => { put(mut c, regs, rem(x, y)) }
+            REMU => { put(mut c, regs, if y == 0 { x } else { x % y }) }
+            BEQ => { if x == y { next = v } }
+            BNE => { if x != y { next = v } }
+            BLT => { if less(x, y) { next = v } }
+            BGE => { if !less(x, y) { next = v } }
+            BLTU => { if x < y { next = v } }
+            BGEU => { if x >= y { next = v } }
+            JAL => { put(mut c, regs, next); next = v }
+            JALR => {
+                let to = (x + v) & 0xFFFFFFFE
+                if (to & 3) != 0 { trap(mut c, JUMP_ALIGN, to, pc); next = c.pc } else { put(mut c, regs, next); next = to }
+            }
+            _ => { if rare(mut c, mut b, mut ram, v, pc, last, n) { stop = n }; next = c.pc }
+        }
+        pc = next
+    }
+    c.pc = pc
+    n
+}
+
+/// Everything `burst` has no fast way for. `i` is the instruction itself. Leaves the next address in
+/// `c.pc`; true if an interrupt might be due now.
+@inline(never) @overflow(wrap)
+fn rare(mut c: Cpu, mut b: Board, mut ram: [u8], i: u32, pc: u32, last: u32, n: u32) -> bool {
+    let f3 = (i >> 12) & 7
+    let good = false
+    let look = false
+    c.pc = pc + 4
+    match i & 0x7F {
+        // Fences: memory is always in order here. FENCE.I says code has changed.
+        0x0F => {
+            good = f3 < 2
+            if f3 == 1 { for k in 0..SLOTS.to_u64() { c.known[k].at = EMPTY } }
+        }
+        0x2F => { good = f3 == 2 && atomic(mut c, mut ram, i, pc, last) }
+        0x73 => {
+            if f3 == 0 { good = system(mut c, i, pc); look = true }
+            else if f3 != 4 {
+                good = csr(mut c, mut b, i, n)
+                // Only mstatus and mie can let in an interrupt that is already waiting.
+                look = ((i >> 20) == 0x300 || (i >> 20) == 0x304) && (c.status & MIE) != 0 && pending(c, b) != 0
+            }
+        }
+        // Jumps and branches that lead between two instructions.
+        0x6F => { good = true; trap(mut c, JUMP_ALIGN, pc + imm_j(i), pc) }
+        0x63 => {
+            let x = rs1(c, i)
+            let y = rs2(c, i)
+            good = true
+            if (match f3 { 0 => x == y, 1 => x != y, 4 => less(x, y), 5 => !less(x, y), 6 => x < y, _ => x >= y }) { trap(mut c, JUMP_ALIGN, pc + imm_b(i), pc) }
+        }
+        _ => {}
+    }
+    if !good { trap(mut c, ILLEGAL, i, pc) }
+    look
+}
+
+/// Atomic memory operations. Leaves the next address in `c.pc`; false if there is no such instruction.
+@inline(never) @overflow(wrap)
+fn atomic(mut c: Cpu, mut ram: [u8], i: u32, pc: u32, last: u32) -> bool {
+    let op = i >> 27
+    let to = rs1(c, i)
+    let v = rs2(c, i)
+    let o = to - RAM
+    let load = op == 2
+    if op > 4 && (op & 3) != 0 { return false }
+    if load && ((i >> 20) & 31) != 0 { return false }
+    if (to & 3) != 0 { trap(mut c, if load { LOAD_ALIGN } else { STORE_ALIGN }, to, pc); return true }
+    if o > last { trap(mut c, if load { LOAD_FAULT } else { STORE_FAULT }, to, pc); return true }
+    c.pc = pc + 4
+    let at = o.to_u64()
+    let old = std.bytes.load_u32_le(ram, at)
+    if load { c.reserved = to; set(mut c, i, old); return true }
+    if op == 3 {
+        let ok = c.reserved == to
+        c.reserved = NOTHING
+        if ok { std.bytes.store_u32_le_slice(mut ram, at, v) }
+        set(mut c, i, one(!ok))
+        return true
+    }
+    let new = match op {
+        0 => old + v
+        1 => v
+        4 => old ^ v
+        8 => old | v
+        12 => old & v
+        16 => if less(old, v) { old } else { v }
+        20 => if less(old, v) { v } else { old }
+        24 => if old < v { old } else { v }
+        _ => if old < v { v } else { old }
+    }
+    std.bytes.store_u32_le_slice(mut ram, at, new)
+    set(mut c, i, old)
+    true
+}
+
+/// ECALL, EBREAK, MRET and WFI. Leaves the next address in `c.pc`.
+@inline(never) @overflow(wrap)
+fn system(mut c: Cpu, i: u32, pc: u32) -> bool {
+    c.pc = pc + 4
+    match i {
+        0x00000073 => { trap(mut c, if c.level == 3 { CALL_MACHINE } else { CALL_USER }, 0, pc) }
+        0x00100073 => { trap(mut c, BREAK, pc, pc) }
+        0x30200073 => {
+            if c.level != 3 { return false }
+            c.pc = c.epc
+            c.level = (c.status >> 11) & 3
+            c.status = (c.status & ~(MIE | MPP)) | ((c.status & MPIE) >> 4) | MPIE
+            if c.level != 3 { c.status = c.status & ~MPRV }
+            c.reserved = NOTHING
+        }
+        0x10500073 => {
+            if c.level != 3 && (c.status & TW) != 0 { return false }
+            c.waiting = 1
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Read and write a control register. False if it doesn't exist or is out of reach.
+@inline(never) @overflow(wrap)
+fn csr(mut c: Cpu, mut b: Board, i: u32, n: u32) -> bool {
+    let which = i >> 20
+    let f3 = (i >> 12) & 7
+    let field = (i >> 15) & 31
+    let v = if f3 > 4 { field } else { c.r[field.to_u64()] }
+    let writes = (f3 & 3) == 1 || field != 0
+    if ((which >> 8) & 3) > c.level || (writes && (which >> 10) == 3) { return false }
+    // The counters user mode sees: cycle, time, instret and their upper halves.
+    if (which & 0xF60) == 0xC00 && c.level == 0 && ((c.counteren >> (which & 31)) & 1) == 0 { return false }
+    // Not counting this instruction itself; and writing a counter replaces its step for this instruction.
+    let total = c.count + n.to_u64() - 1
+    let old = match which {
+        0x300 => c.status
+        0x301 => 0x40101101
+        0x304 => c.ie
+        0x305 => c.tvec
+        0x306 => c.counteren
+        0x340 => c.scratch
+        0x341 => c.epc
+        0x342 => c.cause
+        0x343 => c.tval
+        0x344 => lines(b)
+        0xB00 | 0xC00 => (total + c.cycle_off).to_u32()
+        0xB80 | 0xC80 => ((total + c.cycle_off) >> 32).to_u32()
+        0xB02 | 0xC02 => (total + c.instret_off).to_u32()
+        0xB82 | 0xC82 => ((total + c.instret_off) >> 32).to_u32()
+        0xC01 => time_at(b, n).to_u32()
+        0xC81 => (time_at(b, n) >> 32).to_u32()
+        // Vendor, architecture, implementation, hart and configuration pointer; the unused high half of
+        // mstatus, the environment settings and the counter inhibit register: all zero.
+        0xF11 | 0xF12 | 0xF13 | 0xF14 | 0xF15 | 0x310 | 0x30A | 0x31A | 0x320 => 0
+        _ => {
+            // Performance counters 3 to 31, which count nothing.
+            let k = which & 31
+            if k < 3 || !((which & 0xFE0) == 0xB00 || (which & 0xFE0) == 0xB80 || (which & 0xFE0) == 0x320
+                || (which & 0xFE0) == 0xC00 || (which & 0xFE0) == 0xC80) { return false }
+            0
+        }
+    }
+    if writes {
+        let new = match f3 & 3 {
+            1 => v
+            2 => old | v
+            _ => old & ~v
+        }
+        match which {
+            0x300 => {
+                // Only machine and user mode exist, so the previous mode can only be one of those.
+                let mpp = if (new & MPP) == MPP || (new & MPP) == 0 { new & MPP } else { c.status & MPP }
+                c.status = (new & (MIE | MPIE | MPRV | TW)) | mpp
+            }
+            0x304 => { c.ie = new & 0x888 }
+            0x305 => { c.tvec = new & 0xFFFFFFFD }
+            0x306 => { c.counteren = new & 7 }
+            0x340 => { c.scratch = new }
+            0x341 => { c.epc = new & 0xFFFFFFFC }
+            0x342 => { c.cause = new }
+            0x343 => { c.tval = new }
+            0xB00 => { c.cycle_off = c.cycle_off + new.to_u64() - old.to_u64() - 1 }
+            0xB02 => { c.instret_off = c.instret_off + new.to_u64() - old.to_u64() - 1 }
+            0xB80 => { c.cycle_off = c.cycle_off + ((new.to_u64() - old.to_u64()) << 32) - 1 }
+            0xB82 => { c.instret_off = c.instret_off + ((new.to_u64() - old.to_u64()) << 32) - 1 }
+            _ => {}
+        }
+    }
+    set(mut c, i, old)
+    true
+}

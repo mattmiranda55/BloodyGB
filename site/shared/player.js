@@ -1,5 +1,6 @@
 // Everything around an emulator core: the loop, sound, input, saves, rewinding and the page's tools.
 // A page supplies `config`: see site/bloodygb/app.js.
+import { tabs } from "./tabs.js";
 import { loadCore, crc32, Machine } from "./machine.js";
 import { Screen } from "./screen.js";
 import { gameFromZip } from "./unzip.js";
@@ -345,22 +346,7 @@ function pollGamepad() {
 
 // ---- Tabs and the live views
 
-const tabs = [...document.querySelectorAll("[role=tab]")];
-function choose(tab) {
-  for (const t of tabs) {
-    const on = t === tab;
-    t.setAttribute("aria-selected", on); t.tabIndex = on ? 0 : -1; $(t.getAttribute("aria-controls")).hidden = !on;
-  }
-  watch(true);
-}
-for (const [i, t] of tabs.entries()) {
-  t.onclick = () => choose(t);
-  t.onkeydown = (e) => {
-    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-    if (to === undefined) return;
-    e.preventDefault(); const n = tabs.at(to % tabs.length); choose(n); n.focus();
-  };
-}
+tabs(() => watch());
 
 const views = config.views?.() ?? {};
 function watch() {

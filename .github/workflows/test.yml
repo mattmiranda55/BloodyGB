@@ -49,6 +49,29 @@ jobs:
         run: node tests/bench.mjs ../site/bloodyvb/games/vuengine-platformer-demo.vb
       - name: The website has this build
         run: git diff --exit-code --stat
+  bloodylinux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run: { working-directory: bloodylinux }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Blood
+        run: sh ../tools/install-blood.sh
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: sh tools/build.sh
+      - name: RISC-V tests
+        run: (command -v ld.lld >/dev/null || sudo apt-get install -y -q lld) && sh tests/riscv-tests.sh && node tests/cpu.mjs
+      - name: Terminal
+        run: node tests/term.mjs
+      - name: Linux
+        run: node tests/boot.mjs
+      - name: Speed (for information)
+        run: node tests/bench.mjs
+      - name: The website has this build
+        run: git diff --exit-code --stat
   site:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

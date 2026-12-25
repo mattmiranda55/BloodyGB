@@ -1,0 +1,6 @@
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/root TERM=xterm-256color PAGER=less EDITOR=vi
+export PS1='\[\e[91m\]\u@\h\[\e[0m\]:\w# '
+alias ll='ls -l'
+cd
+resize >/dev/null 2>&1
+cat /etc/motd
