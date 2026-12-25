@@ -2,12 +2,12 @@
 
 A 32-bit RISC-V computer written in [Blood](https://blood-lang.org), running in the browser through WebAssembly, and running Linux.
 
-> Work in progress: the kernel image (`site/bloodylinux/linux.bin`) is still being built, so the page does not start yet.
+![BloodyLinux drawing the Mandelbrot set](docs/screenshot.png)
 
-- **Real Linux**: kernel 6.18 with BusyBox and Lua, built from unmodified source.
-- **Quick**: decoded instructions are remembered, and an idle machine sleeps.
+- **Real Linux**: kernel 6.18 with BusyBox and Lua, built from unmodified source. The same file boots on QEMU.
+- **Quick**: 0.4 seconds from power on to a shell, then 200 to 290 million instructions a second. [Benchmarks](docs/benchmarks.md)
 - **Accurate**: passes all 75 official RISC-V tests that apply. [What was compared](docs/accuracy.md)
-- **Small**: processor, devices and terminal are one 31 KB WebAssembly file.
+- **Small**: processor, devices and terminal are one 31 KB WebAssembly file. The kernel with all its programs is a 2.2 MB download.
 - **The site**: save the whole machine and carry on later, scrollback, copy and paste, extra keys on phones, live registers and memory.
 
 The page itself is [`site/bloodylinux`](../site/bloodylinux).
@@ -17,7 +17,8 @@ The page itself is [`site/bloodylinux`](../site/bloodylinux).
 ```sh
 sh ../tools/install-blood.sh   # Blood 0.0.22 into ~/.blood
 sh tools/build.sh              # build/linux.wasm, copied to site/bloodylinux
-sh image/build.sh              # only to change Linux itself: about an hour, 8 GB of disk
+sh image/build.sh              # only to change Linux itself: an hour or two, 12 GB of disk
+sh image/sources.sh            # collects the source of everything in the kernel
 ```
 
 [`image/`](image) is everything that decides what is in the kernel: versions, configuration, and the files in `/root` and `/etc`. The script downloads the sources with [Buildroot](https://buildroot.org), checks their hashes, and puts the result in `site/bloodylinux/linux.bin`.
@@ -50,7 +51,7 @@ GitHub Actions runs these on every push.
 
 The processor runs until the next moment an interrupt could come, without looking for one in between. When Linux has nothing to do it says so (`WFI`), and the machine sleeps until its timer or a key.
 
-There is no memory management unit. Linux supports that, with limits: programs share one address space, and there is no `fork`, only `vfork`, so the shell is BusyBox's `hush`.
+There is no memory management unit. Linux supports that, with limits: programs share one address space, and there is no `fork`, only `vfork`, so the shell is BusyBox's `hush`. To try the same kernel on QEMU: `qemu-system-riscv32 -M virt -cpu rv32,mmu=false -m 64 -bios none -kernel build/Image -append console=ttyS0 -nographic`.
 
 ## Not here
 

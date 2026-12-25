@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the kernel and its files from source: build/Image. Needs about 8 GB of disk and an hour or two.
+# Build the kernel and its files from source: build/Image. Needs about 12 GB of disk and an hour or two.
 # The needed packages on Ubuntu: build-essential bc cpio file rsync unzip wget flex bison
 set -e
 cd "$(dirname "$0")"

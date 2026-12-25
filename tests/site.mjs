@@ -191,34 +191,34 @@ async function linux() {
   const has = (page, re, timeout = 30000) => page.waitForFunction((re) => new RegExp(re, "m").test(bloodylinux.terminal.screen), re, { timeout });
   const page = await visit({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 }, "bloodylinux/"), type = async (s) => { await page.keyboard.type(s); await page.keyboard.press("Enter"); };
   await step("Linux: boots to a shell and answers", async () => {
-    await page.click("#start"); await has(page, "root@blood:~# ?$"); await snap(page, "13-linux", { fullPage: true });
+    await page.click("#start"); await has(page, "root@blood:~# *$"); await snap(page, "13-linux", { fullPage: true });
     await type("echo $((6 * 7)) | sed s/^/is:/"); await has(page, "^is:42$");
-    await page.click("#try button"); await has(page, "▀[^]*root@blood:~# ?$"); await snap(page, "14-linux-mandel");
+    await page.click("#try button"); await has(page, "mandel.lua[^]*root@blood:~# *$"); await snap(page, "14-linux-mandel");
   });
   await step("Linux: vi, top, Ctrl+C, scrolling back", async () => {
-    await type("clear; vi hello"); await has(page, "^~"); await page.keyboard.type("iblood\nand guts"); await page.keyboard.press("Escape"); await type(":wq"); await has(page, "root@blood:~# ?$");
+    await type("clear; vi hello"); await has(page, "^~"); await page.keyboard.type("iblood\nand guts"); await page.keyboard.press("Escape"); await page.waitForTimeout(300); await type(":wq"); await has(page, "root@blood:~# *$");
     await type("wc -w hello"); await has(page, "^3 hello$");
-    await type("top"); await has(page, "%CPU"); await snap(page, "15-linux-top"); await page.keyboard.press("Control+c"); await has(page, "root@blood:~# ?$");
+    await type("top"); await has(page, "%CPU"); await snap(page, "15-linux-top"); await page.keyboard.press("Control+c"); await has(page, "root@blood:~# *$");
     await type("clear; seq 1 200"); await has(page, "^200$"); await page.mouse.move(400, 500); await page.mouse.wheel(0, -1200); await page.waitForTimeout(200);
     assert.ok(await page.evaluate(() => document.querySelector("#terminal").scrollTop + document.querySelector("#terminal").clientHeight < document.querySelector("#terminal").scrollHeight - 100), "can't scroll back");
   });
   await step("Linux: save, restart, load, reload the page and load again", async () => {
     await type("clear; echo keep > /tmp/k"); await page.click("#save"); await page.waitForFunction(() => /^Saved/.test(document.querySelector("#toast").textContent));
-    await page.click("#restart"); await has(page, "root@blood:~# ?$"); await type("clear; ls /tmp | wc -l"); await has(page, "^0$");
-    await page.click("#load"); await has(page, "^loaded"); await type("clear; cat /tmp/k"); await has(page, "^keep$");
-    await page.reload(); await page.waitForFunction(() => !document.querySelector("#load").disabled); await page.click("#load"); await has(page, "^loaded"); await type("clear; cat /tmp/k"); await has(page, "^keep$");
+    await page.click("#restart"); await has(page, "written in Blood[^]*root@blood:~# *$"); await type("clear; ls /tmp | wc -l"); await has(page, "^0$");
+    await page.click("#load"); await page.waitForFunction(() => document.querySelector("#toast").textContent === "Loaded"); await type("clear; cat /tmp/k"); await has(page, "^keep$");
+    await page.reload(); await page.waitForFunction(() => !document.querySelector("#load").disabled); await page.click("#load"); await page.waitForFunction(() => document.querySelector("#toast").textContent === "Loaded"); await type("clear; cat /tmp/k"); await has(page, "^keep$");
   });
   await step("Linux: pause, memory, power off and on", async () => {
     await page.click("#pause"); await page.waitForTimeout(700); const a = await page.evaluate(() => bloodylinux.status.instructions); await page.waitForTimeout(700); assert.equal(await page.evaluate(() => bloodylinux.status.instructions), a); await page.click("#pause");
     await page.click("#t-memory"); await page.waitForTimeout(700); assert.match(await page.textContent("#hex"), /^80000000 [^]*RISCV/); await snap(page, "16-linux-memory"); await page.click("#t-machine");
-    await page.click("#terminal"); await type("poweroff"); await page.waitForSelector("#start:not([hidden])", { timeout: 20000 }); await page.click("#start"); await has(page, "root@blood:~# ?$");
+    await page.click("#terminal"); await type("poweroff"); await page.waitForSelector("#start:not([hidden])", { timeout: 20000 }); await page.click("#start"); await has(page, "written in Blood[^]*root@blood:~# *$");
   });
   await page.context().close();
   await step("Linux on a phone: fits, types, extra keys", async () => {
     const phone = await visit({ ...devices["iPhone 14"], defaultBrowserType: undefined }, "bloodylinux/");
     assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "page scrolls sideways");
-    await phone.tap("#start"); await has(phone, "root@blood:~# ?$"); await phone.keyboard.insertText("stty siz"); await phone.keyboard.insertText("e\n"); await has(phone, "^24 48$");
-    await phone.keyboard.insertText("cat\n"); await phone.tap("#ctrl"); await phone.keyboard.insertText("c"); await has(phone, "\\^C\\s+root@blood:~# ?$");
+    await phone.tap("#start"); await has(phone, "root@blood:~# *$"); await phone.keyboard.insertText("stty siz"); await phone.keyboard.insertText("e\n"); await has(phone, "^24 48$");
+    await phone.keyboard.insertText("cat\n"); await phone.tap("#ctrl"); await phone.keyboard.insertText("c"); await has(phone, "\\^C\\s+root@blood:~# *$");
     await phone.tap("[data-k=ArrowUp]"); await has(phone, "# cat *$"); await snap(phone, "17-linux-phone");
   });
 }

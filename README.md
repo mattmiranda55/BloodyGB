@@ -6,7 +6,7 @@ Whole computers built in [Blood](https://blood-lang.org), running in the browser
 |---|---|---|
 | [`bloodygb/`](bloodygb) | Game Boy and Game Boy Color | Working. About 130× real time |
 | [`bloodyvb/`](bloodyvb) | Virtual Boy | Working. 20 to 70× real time. Tested on homebrew |
-| [`bloodylinux/`](bloodylinux) | A RISC-V computer that runs Linux | In progress: the kernel image is still to come |
+| [`bloodylinux/`](bloodylinux) | A RISC-V computer that runs Linux | Working. Boots to a shell in under a second |
 
 Each machine is its own folder with its own README, tests and benchmarks. They share one website.
 

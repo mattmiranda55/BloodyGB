@@ -138,14 +138,15 @@ footer { margin-top:clamp(56px,8vw,104px); padding-top:1.6em; border-top:1px sol
 @media (max-width:560px) { body { font-size:14px } .chart div { grid-template-columns:minmax(0,1fr) auto } .chart { gap:1em } .chart div { gap:.25em 2ch } .chart i { grid-row:2; grid-column:1/-1; height:.8em } .bar { gap:.6em 1.3em } .volume { margin-left:0 } .lead br { display:none } }
 @media (prefers-reduced-motion:reduce) { * { transition:none !important } }
 
-/* The terminal: 80 columns of a font whose letters are .6 as wide as they are tall. */
+/* The terminal: 80 columns of a font whose letters are .6 as wide as they are tall. Its block characters are 1.25 tall,
+   and lines are exactly that, rounded down, so that pictures made of them have no gaps. */
 .bezel:has(.terminal) { container-type:inline-size }
-.terminal { position:absolute; inset:0; padding:0 1cqw; overflow:hidden scroll; scrollbar-width:none; font-size:calc(98cqw / var(--cols,80) / .6); line-height:calc(98cqw * var(--h) / var(--w) / var(--rows,24)); cursor:text; overscroll-behavior:contain }
-.terminal pre { white-space:pre; font-variant-ligatures:none }
+.terminal { position:absolute; inset:0; padding:0 1cqw; overflow:hidden scroll; scrollbar-width:none; font-size:calc(98cqw / var(--cols,80) / .6); line-height:1.25; line-height:round(down,1.25em,1px); cursor:text; overscroll-behavior:contain }
+.terminal pre { white-space:pre; font-variant-ligatures:none } .terminal .live { min-height:100% } .terminal span { padding-bottom:.065em }
 .bezel textarea { position:absolute; left:0; bottom:0; width:1px; height:1em; padding:0; border:0; opacity:0; resize:none; font-size:16px }
 .terminal .cursor { outline:1px solid var(--hot); outline-offset:-1px }
 .bezel:has(textarea:focus) .cursor { background:var(--hot) !important; color:#0a0a0a !important; outline:0 }
-.soft { display:none; gap:8px; margin-top:12px } .soft button { flex:1; padding:9px 0; border:1px solid #45413d; background:var(--card); line-height:1.2 }
+.soft { -webkit-tap-highlight-color:transparent; display:none; gap:8px; margin-top:12px } .soft button { flex:1; padding:9px 0; border:1px solid #45413d; background:var(--card); line-height:1.2 }
 .touch .soft { display:flex }
 .try button { text-transform:none; letter-spacing:0; color:var(--ink) }
 .note { margin-top:1.6em }

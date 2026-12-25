@@ -16,9 +16,8 @@ async function kernel() {
 
 let worker, terminal, status, on = false, paused = false, measuring;
 const post = (m, move = []) => worker.postMessage(m, move);
-const small = innerWidth < 620, cols = small ? 48 : 80, rows = 24;
-document.body.style.setProperty("--cols", cols); document.body.style.setProperty("--rows", rows);
-if (small) { document.body.style.setProperty("--w", 48); }
+const small = innerWidth < 620, cols = small ? 48 : 80, rows = small ? 24 : 28;
+for (const [k, v] of [["--cols", cols], ["--w", cols * .6 / .98], ["--h", rows * 1.25]]) document.body.style.setProperty(k, v);
 
 try {
   const [bytes, image] = await Promise.all([get("linux.wasm").then((r) => r.arrayBuffer()), kernel()]), wasm = await WebAssembly.compile(bytes);
@@ -56,10 +55,10 @@ const heard = {
 function pause(to) { paused = to; $("pause").setAttribute("aria-pressed", paused); }
 $("pause").onclick = () => { if (!on) return; pause(!paused); post({ type: "pause", on: paused }); terminal.keys.focus({ preventScroll: true }); };
 $("restart").onclick = () => { if (on) post({ type: "restart" }); terminal?.keys.focus({ preventScroll: true }); };
-$("save").onclick = () => { if (!on) return; saving = terminal.screen; say("Saving"); post({ type: "save" }); };
+$("save").onclick = () => { if (!on) return; saving = terminal.screen; say("Saving"); post({ type: "save" }); terminal.keys.focus({ preventScroll: true }); };
 $("load").onclick = async () => {
   const state = await store.get("machine"); if (!state) return;
-  if (!on) { $("start").click(); } post({ type: "load-state", state });
+  if (!on) { $("start").click(); } post({ type: "load-state", state }); terminal.keys.focus({ preventScroll: true });
 };
 $("full").onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else $("console").requestFullscreen?.().catch(() => {}); terminal?.keys.focus({ preventScroll: true }); };
 $("try").onclick = (e) => { if (e.target.tagName !== "BUTTON") return; if (!on) { say("Boot it first"); return; } terminal.type(e.target.textContent + "\r"); terminal.keys.focus({ preventScroll: true }); };
