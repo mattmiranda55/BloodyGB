@@ -1,0 +1,90 @@
+/// Bit string instructions. One call handles one word and then lets the main loop look around; until
+/// the string is finished `pc` stays put, so an interrupt can come in between.
+namespace bloodyvb
+
+@inline(always) @overflow(wrap)
+fn src_word(mut c: Cpu, mut b: Board, rom: [u16], at: u32) -> u32 {
+    if c.bs_have != 0 && c.bs_at == at { return c.bs_word }
+    b.now = b.now + 4
+    c.bs_word = read32(mut b, rom, at)
+    c.bs_at = at
+    c.bs_have = 1
+    c.bs_word
+}
+
+@inline(never) @overflow(wrap)
+fn bits(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
+    if op > 15 || (op > 3 && op < 8) { b.now = b.now + 1; illegal(mut c, mut b, 2); return }
+    c.r[30] = c.r[30] & 0xFFFFFFFC
+    c.r[27] = c.r[27] & 31
+    if op < 4 { search(mut c, mut b, rom, op); return }
+    c.r[29] = c.r[29] & 0xFFFFFFFC
+    c.r[26] = c.r[26] & 31
+    b.now = b.now + 3
+    let len = c.r[28]
+    if len == 0 { c.bs_have = 0; return }
+    let so = c.r[27]
+    let to = c.r[26]
+    let n = if len < 32 - to { len } else { 32 - to }
+    let src = c.r[30]
+    let v = src_word(mut c, mut b, rom, src) >> so
+    // The next source word is always read ahead, before the result is written.
+    if so + n >= 32 && len > 32 - so {
+        let more = src_word(mut c, mut b, rom, src + 4)
+        if so != 0 { v = v | (more << (32 - so)) }
+    }
+    let mask = (if n == 32 { 0xFFFFFFFFu32 } else { (1u32 << n) - 1 }) << to
+    v = v << to
+    let dst = c.r[29]
+    let old = read32(mut b, rom, dst)
+    let r = match op {
+        8 => old | v
+        9 => old & v
+        10 => old ^ v
+        11 => v
+        12 => old | (v ^ 0xFFFFFFFF)
+        13 => old & (v ^ 0xFFFFFFFF)
+        14 => old ^ v ^ 0xFFFFFFFF
+        _ => v ^ 0xFFFFFFFF
+    }
+    write32(mut b, dst, (old & (mask ^ 0xFFFFFFFF)) | (r & mask))
+    b.now = b.now + 8
+    c.r[30] = src + ((so + n) >> 5) * 4
+    c.r[27] = (so + n) & 31
+    c.r[29] = dst + ((to + n) >> 5) * 4
+    c.r[26] = (to + n) & 31
+    c.r[28] = len - n
+    if len != n { c.pc = c.pc - 2 } else { c.bs_have = 0 }
+}
+
+/// Find the first 0 or 1. Afterwards the string starts just past it.
+@overflow(wrap)
+fn search(mut c: Cpu, mut b: Board, rom: [u16], op: u32) {
+    let down = (op & 1) != 0
+    b.now = b.now + 3
+    c.f = c.f | Z
+    let len = c.r[28]
+    if len == 0 { return }
+    let at = c.r[30]
+    let off = c.r[27]
+    b.now = b.now + 4
+    let v = read32(mut b, rom, at)
+    if op < 2 { v = v ^ 0xFFFFFFFF }
+    let room = if down { off + 1 } else { 32 - off }
+    let n = if len < room { len } else { room }
+    let k: u32 = 0
+    while k < n && ((v >> (if down { off - k } else { off + k })) & 1) == 0 { k = k + 1 }
+    let found = k < n
+    // `used` bits are finished with, including the one found.
+    let used = if found { k + 1 } else { n }
+    c.r[29] = c.r[29] + k
+    c.r[28] = len - used
+    if down {
+        if used > off { c.r[30] = at - 4 }
+        c.r[27] = (off - used) & 31
+    } else {
+        if off + used > 31 { c.r[30] = at + 4 }
+        c.r[27] = (off + used) & 31
+    }
+    if found { c.f = c.f & (Z ^ 15) } else if len != n { c.pc = c.pc - 2 }
+}

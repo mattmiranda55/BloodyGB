@@ -1,0 +1,172 @@
+/// Reset, the main loop, and the functions the host calls.
+namespace bloodyvb
+
+@repr(C)
+pub struct Machine { cpu: Cpu, board: Board }
+
+const FRAME: u64 = 400000
+
+fn reset(mut m: Machine) {
+    m.cpu.pc = 0xFFFFFFF0
+    m.cpu.sys = NP
+    m.cpu.ecr = 0xFFF0
+    m.cpu.word = 0xFFFFFFFF
+    m.cpu.ld_t = NEVER
+    m.cpu.st_t = NEVER
+    m.cpu.slow_t = NEVER
+    m.board.count = 0xFFFF
+    m.board.ccsr = 0xFF
+    m.board.com_t = NEVER
+    m.board.pad_t = NEVER
+    m.board.keys_t = NEVER
+    m.board.pad = 2
+    m.board.vip.draw_t = NEVER
+    m.board.vip.cta = 0xAFAF
+    for i in 0..2048u64 { m.board.vip.stale[i] = 1 }
+}
+
+@inline(always)
+fn sooner(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Bring the hardware up to date, take an interrupt if one is due, and set the next stop.
+@inline(never) @overflow(wrap)
+fn service(mut c: Cpu, mut b: Board) {
+    while b.now >= b.vip.disp_t || b.now >= b.vip.draw_t {
+        if b.vip.disp_t <= b.vip.draw_t { display_step(mut b) } else { draw_step(mut b) }
+    }
+    if b.now >= timer_next(b) { timer_sync(mut b) }
+    if b.now >= b.com_t { link_done(mut b) }
+    if b.now >= b.pad_t { b.pad = pad_now(mut b); b.scr = b.scr & 0xFD; b.pad_t = NEVER }
+
+    if b.irq != 0 && (c.sys & (ID | EP | NP)) == 0 && c.mode != DEAD {
+        let level: u32 = if (b.irq & IRQ_VIP) != 0 { 4 } else if (b.irq & IRQ_LINK) != 0 { 3 } else { 1 }
+        if level >= ((c.sys >> 16) & 15) {
+            raise(mut c, mut b, 0xFE00 | (level << 4), 0xFFFFFE00 | (level << 4), c.pc)
+            c.sys = (c.sys & 0xFFF0FFFF) | ((level + 1) << 16)
+            c.mode = RUN
+        }
+    }
+    b.next = sooner(sooner(b.vip.disp_t, b.vip.draw_t), sooner(timer_next(b), sooner(b.com_t, b.pad_t)))
+    if c.mode != RUN { b.now = b.next; return }
+    if (c.sys & AE) != 0 {
+        // Watching for one address means looking before every instruction.
+        if c.pc == c.adtre { raise(mut c, mut b, 0xFFC0, 0xFFFFFFC0, c.pc) }
+        b.next = b.now + 1
+    }
+}
+
+@inline(always)
+fn run(mut c: Cpu, mut b: Board, rom: [u16]) {
+    while b.now < b.next { let i = fetch(mut c, mut b, rom); exec(mut c, mut b, rom, i) }
+}
+
+// ---- Host interface. The host owns one zeroed block of `vb_size` bytes. `rom` is a power of two long.
+
+@export("vb_size") pub fn size() -> u32 { std.mem.size_of<Machine>().to_u32() }
+@export("vb_reset") pub fn host_reset(mut m: Machine, _rom: [u16], _model: u32) { reset(mut m) }
+
+/// Run to the start of the next display frame: 20 ms.
+@export("vb_frame")
+pub fn frame(mut m: Machine, rom: [u16]) {
+    m.board.frame_done = 0
+    loop {
+        service(mut m.cpu, mut m.board)
+        if m.board.frame_done != 0 { break }
+        run(mut m.cpu, mut m.board, rom)
+    }
+    vsu_sync(mut m.board)
+}
+
+/// Buttons, 1 = pressed, in the controller's own order from bit 2 (A) to bit 15. They change `delay`
+/// cycles from now.
+@export("vb_buttons") @overflow(wrap)
+pub fn buttons(mut m: Machine, bits: u32, delay: u32) {
+    if m.board.keys_t != NEVER { m.board.keys = m.board.keys_new }
+    m.board.keys_new = bits
+    m.board.keys_t = m.board.now + delay.to_u64()
+}
+/// 0 left eye, 1 right eye, 2 both.
+@export("vb_view") pub fn set_view(mut m: Machine, view: u32) { m.board.view = view }
+
+/// The picture as RGBA through a host table of 256 brightnesses. With both eyes on, 256 more entries
+/// give the right eye's colour, and the two add.
+@export("vb_pixels") @overflow(wrap)
+pub fn pixels(m: Machine, table: [u32], mut out: [u32]) -> u32 {
+    if out.len() < 86016 || table.len() < 512 { return 0 }
+    let from: u64 = if m.board.view == 1 { 86016 } else { 0 }
+    for i in 0..86016u64 { out[i] = table[m.board.vip.light[from + i].to_u64()] }
+    if m.board.view == 2 { for i in 0..86016u64 { out[i] = out[i] | table[256 + m.board.vip.light[86016 + i].to_u64()] } }
+    1
+}
+/// Move finished stereo samples into `out`; returns how many frames.
+@export("vb_audio") @overflow(wrap)
+pub fn audio(mut m: Machine, mut out: [f32]) -> u32 {
+    let n = m.board.vsu.n.to_u64()
+    m.board.vsu.n = 0
+    if out.len() < n * 2 { return 0 }
+    for i in 0..n * 2 { out[i] = m.board.vsu.buf[i] }
+    n.to_u32()
+}
+@export("vb_mute") pub fn mute(mut m: Machine, bits: u32) { m.board.vsu.mute = bits }
+
+/// Look at a byte of memory without disturbing anything.
+@export("vb_peek") @overflow(wrap)
+pub fn peek(m: Machine, rom: [u16], at: u32) -> u32 {
+    if ((at >> 24) & 7) == 2 { return 0 }
+    let a = at & 0x7FFFE
+    let v = if ((at >> 24) & 7) == 0 && a >= 0x5E000 && a < 0x60000 { vip_read(m.board, a) } else { code(m.board, rom, at) }
+    (v >> ((at & 1) * 8)) & 0xFF
+}
+/// 0-31 registers, 32 PC, 33 PSW, 40 battery RAM length, 41 battery RAM changed (cleared by reading),
+/// 42 frames, 43 cycles.
+@export("vb_info") @overflow(wrap)
+pub fn info(mut m: Machine, what: u32) -> u32 {
+    if what < 32 { return m.cpu.r[what.to_u64()] }
+    match what {
+        32 => m.cpu.pc
+        33 => psw(m.cpu)
+        40 => 65536
+        41 => { let d = m.board.dirty; m.board.dirty = 0; d }
+        42 => m.board.frames
+        43 => m.board.now.to_u32()
+        44 => m.cpu.mode
+        _ => 0
+    }
+}
+@export("vb_state_size") pub fn state_size(_m: Machine) -> u32 { std.mem.size_of<Machine>().to_u32() }
+
+@export("vb_battery_get") pub fn battery_get(m: Machine, mut out: [u8]) -> u32 {
+    if out.len() < 65536 { return 0 }
+    for i in 0..65536u64 { out[i] = m.board.sram[i] }
+    65536
+}
+@export("vb_battery_set") pub fn battery_set(mut m: Machine, data: [u8], _away: u32) {
+    if data.len() < 65536 { return }
+    for i in 0..65536u64 { m.board.sram[i] = data[i] }
+}
+
+/// For tests: load the CPU (32 registers, PC, PSW), run one instruction to its end, store it back.
+@export("vb_step") @overflow(wrap)
+pub fn step(mut m: Machine, rom: [u16], mut io: [u32]) -> u32 {
+    if io.len() < 40 { return 0 }
+    for i in 0..32u64 { m.cpu.r[i] = io[i] }
+    m.cpu.r[0] = 0
+    m.cpu.pc = io[32]
+    m.cpu.f = io[33] & 15
+    m.cpu.sys = io[33] & PSW_BITS & 0xFFFFFFF0
+    m.cpu.bs_have = 0
+    let at = m.cpu.pc
+    let t = m.board.now
+    loop {
+        let i = fetch(mut m.cpu, mut m.board, rom)
+        exec(mut m.cpu, mut m.board, rom, i)
+        if m.cpu.pc != at || m.cpu.mode != RUN || (i >> 10) != 0x1F { break }
+    }
+    for i in 0..32u64 { io[i] = m.cpu.r[i] }
+    io[32] = m.cpu.pc
+    io[33] = psw(m.cpu)
+    io[34] = m.cpu.ecr
+    io[35] = m.cpu.eipc
+    io[36] = (m.board.now - t).to_u32()
+    1
+}

@@ -1,0 +1,1 @@
+Package { name: "bloodyvb", caps: [], ffi: Ffi { symbols: ["vb_*"] } }

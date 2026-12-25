@@ -1,0 +1,350 @@
+/// The processor: NEC's V810 with Nintendo's extra instructions, at 20 MHz.
+///
+/// `Board.now` counts CPU cycles. The main loop runs instructions until `Board.next`, when some
+/// hardware needs attention; anything that could let an interrupt in moves `next` to now.
+namespace bloodyvb
+
+/// Flags in `Cpu.f`, laid out as in PSW.
+const Z: u32 = 1
+const S: u32 = 2
+const OV: u32 = 4
+const CY: u32 = 8
+/// The other PSW bits, in `Cpu.sys`.
+const FPR: u32 = 0x10
+const FUD: u32 = 0x20
+const FOV: u32 = 0x40
+const FZD: u32 = 0x80
+const FIV: u32 = 0x100
+const FRO: u32 = 0x200
+const ID: u32 = 0x1000
+const AE: u32 = 0x2000
+const EP: u32 = 0x4000
+const NP: u32 = 0x8000
+const PSW_BITS: u32 = 0xFF3FF
+
+/// `Cpu.mode`
+const RUN: u32 = 0
+const HALTED: u32 = 1
+const DEAD: u32 = 2
+
+@repr(C)
+pub struct Cpu {
+    r: [u32; 32], pc: u32, f: u32, sys: u32, mode: u32,
+    eipc: u32, eipsw: u32, fepc: u32, fepsw: u32, ecr: u32,
+    adtre: u32, chcw: u32, sr29: u32, sr31: u32,
+    /// Instruction cache tags: address bits 10 and up, then a valid bit for each 4-byte half.
+    tag: [u32; 128],
+    /// Address / 4 of the instruction word already fetched.
+    word: u32,
+    /// Bit string source word read ahead: address, value, valid.
+    bs_at: u32, bs_word: u32, bs_have: u32,
+    /// When the last load, slow instruction and store ended: neighbours overlap in the pipeline.
+    ld_t: u64, slow_t: u64, st_t: u64,
+}
+
+@inline(always) @overflow(wrap)
+fn sx8(v: u32) -> u32 { v.to_u8().to_i8().to_i32().to_u32() }
+@inline(always) @overflow(wrap)
+fn sx16(v: u32) -> u32 { v.to_u16().to_i16().to_i32().to_u32() }
+@inline(always) @overflow(wrap)
+fn sar(v: u32, n: u32) -> u32 { (v.to_i32() >> n.to_i32()).to_u32() }
+
+@inline(always)
+fn zs(v: u32) -> u32 { (if v == 0 { Z } else { 0 }) | ((v >> 30) & S) }
+@inline(always)
+fn set(mut c: Cpu, i: u32, v: u32) { c.r[(i & 31).to_u64()] = v; c.r[0] = 0 }
+@inline(always)
+fn get(c: Cpu, i: u32) -> u32 { c.r[(i & 31).to_u64()] }
+@inline(always)
+fn psw(c: Cpu) -> u32 { c.f | c.sys }
+/// Anything written here can unmask an interrupt.
+@inline(always)
+fn set_psw(mut c: Cpu, mut b: Board, v: u32) { c.f = v & 15; c.sys = v & PSW_BITS & 0xFFFFFFF0; b.next = 0 }
+
+@inline(always) @overflow(wrap)
+fn add(mut c: Cpu, a: u32, v: u32) -> u32 {
+    let r = a + v
+    c.f = zs(r) | ((((a ^ r) & (v ^ r)) >> 29) & OV) | (if r < a { CY } else { 0 })
+    r
+}
+@inline(always) @overflow(wrap)
+fn sub(mut c: Cpu, a: u32, v: u32) -> u32 {
+    let r = a - v
+    c.f = zs(r) | ((((a ^ v) & (a ^ r)) >> 29) & OV) | (if a < v { CY } else { 0 })
+    r
+}
+@inline(always)
+fn logic(mut c: Cpu, r: u32) -> u32 { c.f = (c.f & CY) | zs(r); r }
+/// Carry is the last bit shifted out, or clear for a shift of zero.
+@inline(always) @overflow(wrap)
+fn shl(mut c: Cpu, v: u32, n: u32) -> u32 {
+    let w = v.to_u64() << n.to_u64()
+    c.f = zs(w.to_u32()) | (((w >> 32) & 1).to_u32() << 3)
+    w.to_u32()
+}
+@inline(always) @overflow(wrap)
+fn shr(mut c: Cpu, v: u32, n: u32) -> u32 {
+    let w = (v.to_u64() << 32) >> n.to_u64()
+    c.f = zs((w >> 32).to_u32()) | (((w >> 31) & 1).to_u32() << 3)
+    (w >> 32).to_u32()
+}
+@inline(always) @overflow(wrap)
+fn shra(mut c: Cpu, v: u32, n: u32) -> u32 {
+    let r = sar(v, n)
+    let out = if n == 0 { 0 } else { (sar(v, n - 1) & 1) << 3 }
+    c.f = zs(r) | out
+    r
+}
+
+/// Branch conditions 0 to 7 as one byte for each combination of flags; 8 to 15 are their opposites.
+const COND_LOW: u64 = 0xBD31EDE1FCF0AC20
+const COND_HIGH: u64 = 0xBF3BEFEBFEFAAE2A
+@inline(always) @overflow(wrap)
+fn cond(f: u32, n: u32) -> bool {
+    let t = if f < 8 { COND_LOW } else { COND_HIGH }
+    (((t >> ((f & 7) * 8 + (n & 7)).to_u64()).to_u32() ^ (n >> 3)) & 1) != 0
+}
+
+/// Time to fetch the instruction word holding `pc`, beyond what the pipeline hides.
+@overflow(wrap)
+fn next_word(mut c: Cpu, mut b: Board) {
+    c.word = c.pc >> 2
+    let wait = code_wait(b, c.pc)
+    if (c.chcw & 2) == 0 { b.now = b.now + wait * 2; return }
+    let i = ((c.pc >> 3) & 127).to_u64()
+    let half = 1u32 << ((c.pc >> 2) & 1)
+    let old = c.tag[i]
+    let same = (old >> 2) == (c.pc >> 10)
+    if same && (old & half) != 0 { return }
+    c.tag[i] = ((c.pc >> 10) << 2) | half | (if same { old & 3 } else { 0 })
+    b.now = b.now + 3 + wait * 2
+}
+@inline(always) @overflow(wrap)
+fn fetch(mut c: Cpu, mut b: Board, rom: [u16]) -> u32 {
+    if (c.pc >> 2) != c.word { next_word(mut c, mut b) }
+    let v = code(b, rom, c.pc)
+    c.pc = c.pc + 2
+    v
+}
+
+/// `ret` is where the handler will return to.
+@inline(never) @overflow(wrap)
+fn raise(mut c: Cpu, mut b: Board, code: u32, handler: u32, ret: u32) {
+    if (c.sys & NP) != 0 {
+        write32(mut b, 0, 0xFFFF0000 | code)
+        write32(mut b, 4, psw(c))
+        write32(mut b, 8, c.pc)
+        c.mode = DEAD
+        b.next = 0
+        return
+    }
+    if (c.sys & EP) != 0 {
+        c.ecr = (c.ecr & 0xFFFF) | (code << 16)
+        c.fepsw = psw(c)
+        c.fepc = ret
+        c.sys = c.sys | NP
+        c.pc = 0xFFFFFFD0
+    } else {
+        c.ecr = (c.ecr & 0xFFFF0000) | code
+        c.eipsw = psw(c)
+        c.eipc = ret
+        c.sys = c.sys | EP
+        c.pc = handler
+    }
+    c.sys = (c.sys | ID) & (AE ^ 0xFFFFFFFF)
+    c.bs_have = 0
+}
+fn illegal(mut c: Cpu, mut b: Board, size: u32) { let at = c.pc - size; c.pc = at; raise(mut c, mut b, 0xFF90, 0xFFFFFF90, at) }
+
+/// Loads overlap the instruction before them if it was a load, and hide behind a slow one.
+@inline(always) @overflow(wrap)
+fn load_time(mut c: Cpu, mut b: Board, alone: u64) {
+    b.now = b.now + (if c.ld_t == b.now { alone - 1 } else if c.slow_t == b.now { 1 } else { alone })
+    c.ld_t = b.now
+}
+@inline(always) @overflow(wrap)
+fn store_time(mut c: Cpu, mut b: Board, again: u64) {
+    b.now = b.now + (if c.st_t == b.now { again } else { 1 })
+    c.st_t = b.now
+}
+
+@inline(never) @overflow(wrap)
+fn ldsr(mut c: Cpu, mut b: Board, rom: [u16], i: u32, v: u32) {
+    match i {
+        0 => { c.eipc = v & 0xFFFFFFFE }
+        1 => { c.eipsw = v & PSW_BITS }
+        2 => { c.fepc = v & 0xFFFFFFFE }
+        3 => { c.fepsw = v & PSW_BITS }
+        5 => { set_psw(mut c, mut b, v) }
+        24 => {
+            c.chcw = v & 2
+            let sa = v & 0xFFFFFF00
+            if (v & 1) != 0 {
+                let first = v >> 20
+                let n = (v >> 8) & 0xFFF
+                let i = first
+                while i < 128 && i - first < n { c.tag[i.to_u64()] = 0; i = i + 1 }
+            } else if (v & 0x10) != 0 { cache_dump(mut c, mut b, sa) }
+            else if (v & 0x20) != 0 { cache_restore(mut c, mut b, rom, sa) }
+            c.word = 0xFFFFFFFF
+        }
+        25 => { c.adtre = v & 0xFFFFFFFE }
+        29 => { c.sr29 = v }
+        31 => { c.sr31 = if (v >> 31) != 0 { 0 - v } else { v } }
+        _ => {}
+    }
+}
+fn stsr(c: Cpu, i: u32) -> u32 {
+    match i {
+        0 => c.eipc, 1 => c.eipsw, 2 => c.fepc, 3 => c.fepsw, 4 => c.ecr, 5 => psw(c)
+        6 => 0x5346, 7 => 0xE0, 24 => c.chcw, 25 => c.adtre, 29 => c.sr29, 30 => 4, 31 => c.sr31
+        _ => 0
+    }
+}
+/// The cache's contents always match memory here, so only its tags are real.
+@overflow(wrap)
+fn cache_dump(mut c: Cpu, mut b: Board, sa: u32) {
+    for i in 0..128u32 {
+        let t = c.tag[i.to_u64()]
+        write32(mut b, sa + 1024 + i * 4, (t >> 2) | ((t & 3) << 22))
+    }
+    b.now = b.now + 1536
+}
+@overflow(wrap)
+fn cache_restore(mut c: Cpu, mut b: Board, rom: [u16], sa: u32) {
+    for i in 0..128u32 {
+        let t = read32(mut b, rom, sa + 1024 + i * 4)
+        c.tag[i.to_u64()] = ((t & 0x3FFFFF) << 2) | ((t >> 22) & 3)
+    }
+    b.now = b.now + 1536
+}
+
+@inline(always) @overflow(wrap)
+fn multiply(mut c: Cpu, d: u32, lo: u32, hi: u32, over: bool) {
+    c.r[30] = hi
+    set(mut c, d, lo)
+    c.f = (c.f & CY) | zs(lo) | (if over { OV } else { 0 })
+}
+@inline(never) @overflow(wrap)
+fn divide(mut c: Cpu, mut b: Board, d: u32, by: u32, signed: bool) {
+    let a = get(c, d)
+    if by == 0 { let at = c.pc - 2; c.pc = at; raise(mut c, mut b, 0xFF80, 0xFFFFFF80, at); return }
+    if signed && a == 0x80000000 && by == 0xFFFFFFFF { multiply(mut c, d, a, 0, true); return }
+    let (q, m): (u32, u32) = if signed { ((a.to_i32() / by.to_i32()).to_u32(), (a.to_i32() % by.to_i32()).to_u32()) } else { (a / by, a % by) }
+    multiply(mut c, d, q, m, false)
+}
+
+@inline(always) @overflow(wrap)
+fn slow(mut c: Cpu, mut b: Board, n: u64) { b.now = b.now + n; c.slow_t = b.now }
+
+fn reverse(x: u32) -> u32 {
+    let v = ((x >> 1) & 0x55555555) | ((x & 0x55555555) << 1)
+    v = ((v >> 2) & 0x33333333) | ((v & 0x33333333) << 2)
+    v = ((v >> 4) & 0x0F0F0F0F) | ((v & 0x0F0F0F0F) << 4)
+    v = ((v >> 8) & 0x00FF00FF) | ((v & 0x00FF00FF) << 8)
+    (v >> 16) | (v << 16)
+}
+
+@inline(never) @overflow(wrap)
+fn extended(mut c: Cpu, mut b: Board, rom: [u16], d: u32, s: u32) {
+    let op = fetch(mut c, mut b, rom) >> 10
+    let a = get(c, d)
+    match op {
+        8 => { set(mut c, d, (a & 0xFFFF0000) | ((a << 8) & 0xFF00) | ((a >> 8) & 0xFF)); slow(mut c, mut b, 6) }
+        9 => { set(mut c, d, (a >> 16) | (a << 16)); b.now = b.now + 1 }
+        10 => { set(mut c, d, reverse(get(c, s))); slow(mut c, mut b, 22) }
+        12 => { set(mut c, d, a * sar(get(c, s) << 15, 15)); slow(mut c, mut b, 9) }
+        _ => { float(mut c, mut b, op, d, s) }
+    }
+}
+
+/// Run one instruction, already fetched.
+@inline(always) @overflow(wrap)
+fn exec(mut c: Cpu, mut b: Board, rom: [u16], i: u32) {
+    let d = (i >> 5) & 31
+    let s = i & 31
+    let imm5 = sar(i << 27, 27)
+    match i >> 10 {
+        0x00 => { set(mut c, d, get(c, s)); b.now = b.now + 1 }
+        0x01 => { let r = add(mut c, get(c, d), get(c, s)); set(mut c, d, r); b.now = b.now + 1 }
+        0x02 => { let r = sub(mut c, get(c, d), get(c, s)); set(mut c, d, r); b.now = b.now + 1 }
+        0x03 => { let _r = sub(mut c, get(c, d), get(c, s)); b.now = b.now + 1 }
+        0x04 => { let r = shl(mut c, get(c, d), get(c, s) & 31); set(mut c, d, r); b.now = b.now + 1 }
+        0x05 => { let r = shr(mut c, get(c, d), get(c, s) & 31); set(mut c, d, r); b.now = b.now + 1 }
+        0x06 => { c.pc = get(c, s) & 0xFFFFFFFE; b.now = b.now + 3 }
+        0x07 => { let r = shra(mut c, get(c, d), get(c, s) & 31); set(mut c, d, r); b.now = b.now + 1 }
+        0x08 => {
+            let w = (get(c, d).to_i32().to_i64() * get(c, s).to_i32().to_i64()).to_u64()
+            let lo = w.to_u32()
+            multiply(mut c, d, lo, (w >> 32).to_u32(), (w >> 32).to_u32() != sar(lo, 31))
+            slow(mut c, mut b, 13)
+        }
+        0x09 => { slow(mut c, mut b, 38); divide(mut c, mut b, d, get(c, s), true) }
+        0x0A => {
+            let w = get(c, d).to_u64() * get(c, s).to_u64()
+            multiply(mut c, d, w.to_u32(), (w >> 32).to_u32(), (w >> 32) != 0)
+            slow(mut c, mut b, 13)
+        }
+        0x0B => { slow(mut c, mut b, 36); divide(mut c, mut b, d, get(c, s), false) }
+        0x0C => { let r = logic(mut c, get(c, d) | get(c, s)); set(mut c, d, r); b.now = b.now + 1 }
+        0x0D => { let r = logic(mut c, get(c, d) & get(c, s)); set(mut c, d, r); b.now = b.now + 1 }
+        0x0E => { let r = logic(mut c, get(c, d) ^ get(c, s)); set(mut c, d, r); b.now = b.now + 1 }
+        0x0F => { let r = logic(mut c, get(c, s) ^ 0xFFFFFFFF); set(mut c, d, r); b.now = b.now + 1 }
+        0x10 => { set(mut c, d, imm5); b.now = b.now + 1 }
+        0x11 => { let r = add(mut c, get(c, d), imm5); set(mut c, d, r); b.now = b.now + 1 }
+        0x12 => { set(mut c, d, if cond(c.f, s & 15) { 1 } else { 0 }); b.now = b.now + 1 }
+        0x13 => { let _r = sub(mut c, get(c, d), imm5); b.now = b.now + 1 }
+        0x14 => { let r = shl(mut c, get(c, d), s); set(mut c, d, r); b.now = b.now + 1 }
+        0x15 => { let r = shr(mut c, get(c, d), s); set(mut c, d, r); b.now = b.now + 1 }
+        0x16 => { c.sys = c.sys & (ID ^ 0xFFFFFFFF); b.now = b.now + 12; b.next = 0 }
+        0x17 => { let r = shra(mut c, get(c, d), s); set(mut c, d, r); b.now = b.now + 1 }
+        0x18 => { b.now = b.now + 15; raise(mut c, mut b, 0xFFA0 + s, 0xFFFFFFA0 + (s & 16), c.pc) }
+        0x19 => {
+            b.now = b.now + 10
+            if (c.sys & NP) != 0 { c.pc = c.fepc; set_psw(mut c, mut b, c.fepsw) } else { c.pc = c.eipc; set_psw(mut c, mut b, c.eipsw) }
+        }
+        0x1A => { c.mode = HALTED; b.now = b.now + 1; b.next = 0 }
+        0x1C => { b.now = b.now + 8; ldsr(mut c, mut b, rom, s, get(c, d)) }
+        0x1D => { b.now = b.now + 8; set(mut c, d, stsr(c, s)) }
+        0x1E => { c.sys = c.sys | ID; b.now = b.now + 12 }
+        0x1F => { bits(mut c, mut b, rom, s) }
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 => {
+            if cond(c.f, (i >> 9) & 15) { c.pc = c.pc - 2 + (sar(i << 23, 23) & 0xFFFFFFFE); b.now = b.now + 3 } else { b.now = b.now + 1 }
+        }
+        0x28 => { let v = get(c, s) + sx16(fetch(mut c, mut b, rom)); set(mut c, d, v); b.now = b.now + 1 }
+        0x29 => { let v = sx16(fetch(mut c, mut b, rom)); let r = add(mut c, get(c, s), v); set(mut c, d, r); b.now = b.now + 1 }
+        0x2A => { jump(mut c, mut b, rom, i) }
+        0x2B => { let at = c.pc + 2; jump(mut c, mut b, rom, i); c.r[31] = at }
+        0x2C => { let v = fetch(mut c, mut b, rom); let r = logic(mut c, get(c, s) | v); set(mut c, d, r); b.now = b.now + 1 }
+        0x2D => { let v = fetch(mut c, mut b, rom); let r = logic(mut c, get(c, s) & v); set(mut c, d, r); b.now = b.now + 1 }
+        0x2E => { let v = fetch(mut c, mut b, rom); let r = logic(mut c, get(c, s) ^ v); set(mut c, d, r); b.now = b.now + 1 }
+        0x2F => { let v = get(c, s) + (fetch(mut c, mut b, rom) << 16); set(mut c, d, v); b.now = b.now + 1 }
+        0x30 => { let at = ea(mut c, mut b, rom, s); load_time(mut c, mut b, 3); set(mut c, d, sx8(read8(mut b, rom, at))) }
+        0x31 => { let at = ea(mut c, mut b, rom, s); load_time(mut c, mut b, 3); set(mut c, d, sx16(read16(mut b, rom, at))) }
+        0x33 | 0x3B => { let at = ea(mut c, mut b, rom, s); load_time(mut c, mut b, 5); set(mut c, d, read32(mut b, rom, at)) }
+        0x34 | 0x3C => { let at = ea(mut c, mut b, rom, s); store_time(mut c, mut b, 2); write8(mut b, at, get(c, d)) }
+        0x35 | 0x3D => { let at = ea(mut c, mut b, rom, s); store_time(mut c, mut b, 2); write16(mut b, at, get(c, d)) }
+        0x37 | 0x3F => { let at = ea(mut c, mut b, rom, s); store_time(mut c, mut b, 4); write32(mut b, at, get(c, d)) }
+        0x38 => { let at = ea(mut c, mut b, rom, s); load_time(mut c, mut b, 3); set(mut c, d, read8(mut b, rom, at)) }
+        0x39 => { let at = ea(mut c, mut b, rom, s); load_time(mut c, mut b, 3); set(mut c, d, read16(mut b, rom, at)) }
+        0x3A => {
+            let at = ea(mut c, mut b, rom, s)
+            let v = read32(mut b, rom, at)
+            let r = sub(mut c, get(c, d), v)
+            write32(mut b, at, if r == 0 { c.r[30] } else { v })
+            set(mut c, d, v)
+            slow(mut c, mut b, 26)
+        }
+        0x3E => { extended(mut c, mut b, rom, d, s) }
+        _ => { b.now = b.now + 1; illegal(mut c, mut b, 2) }
+    }
+}
+@inline(always) @overflow(wrap)
+fn ea(mut c: Cpu, mut b: Board, rom: [u16], s: u32) -> u32 { get(c, s) + sx16(fetch(mut c, mut b, rom)) }
+@inline(always) @overflow(wrap)
+fn jump(mut c: Cpu, mut b: Board, rom: [u16], i: u32) {
+    let at = c.pc - 2
+    let lo = fetch(mut c, mut b, rom)
+    c.pc = at + (sar(((i << 16) | lo) << 6, 6) & 0xFFFFFFFE)
+    b.now = b.now + 3
+}

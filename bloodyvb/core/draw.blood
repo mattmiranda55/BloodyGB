@@ -1,0 +1,273 @@
+/// Drawing one strip of 8 rows, for both eyes. A column of 8 dots is a halfword, two bits a dot, top
+/// dot lowest, both here and in the frame buffer.
+namespace bloodyvb
+
+const MAPS: u64 = 0x10000
+const WORLDS: u64 = 0x1EC00
+const OBJECTS: u64 = 0x1F000
+
+@inline(always) @overflow(wrap)
+fn sx(v: u16, bits: u32) -> i32 { (v.to_u32() << (32 - bits)).to_i32() >> (32 - bits).to_i32() }
+fn abs32(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+/// Rebuild a character's sideways copy.
+@inline(never) @overflow(wrap)
+fn turn(mut b: Board, ch: u64) {
+    b.vip.stale[ch] = 0
+    let from = 0x3000 + (ch >> 9) * 0x4000 + (ch & 511) * 8
+    for x in 0..8u64 {
+        let c: u16 = 0
+        for y in 0..8u64 { c = c | (((b.vram[from + y] >> (x * 2).to_u16()) & 3) << (y * 2).to_u16()) }
+        b.vip.turned[ch * 8 + x] = c
+    }
+}
+/// Upside down.
+@inline(always) @overflow(wrap)
+fn flip(c: u32) -> u32 {
+    let v = ((c >> 2) & 0x3333) | ((c & 0x3333) << 2)
+    v = ((v >> 4) & 0x0F0F) | ((v & 0x0F0F) << 4)
+    ((v >> 8) | (v << 8)) & 0xFFFF
+}
+/// Put 8 dots through a palette and over what is there. Colour 0 is see-through.
+@inline(always) @overflow(wrap)
+fn blend(under: u16, c: u32, pal: u32) -> u16 {
+    let lo = c & 0x5555
+    let hi = (c >> 1) & 0x5555
+    let any = lo | hi
+    let v = (lo & (hi ^ 0x5555)) * ((pal >> 2) & 3) | (hi & (lo ^ 0x5555)) * ((pal >> 4) & 3) | (lo & hi) * ((pal >> 6) & 3)
+    ((under.to_u32() & ((any * 3) ^ 0xFFFF)) | v).to_u16()
+}
+
+/// Up to 8 columns of a character: `up` and `down` shift it within the strip, `keep` masks rows.
+@inline(always) @overflow(wrap)
+fn put_char(mut b: Board, cell: u32, pal: u32, eye: u64, x: i32, from: i32, to: i32, up: u32, down: u32, keep: u32) {
+    let ch = (cell & 0x7FF).to_u64()
+    if b.vip.stale[ch] != 0 { turn(mut b, ch) }
+    let a = if x < from { from } else { x }
+    let z = if x + 8 > to { to } else { x + 8 }
+    let turnx: i32 = if (cell & 0x2000) != 0 { 7 } else { 0 }
+    let i = a
+    while i < z {
+        let c = b.vip.turned[ch * 8 + ((i - x) ^ turnx).to_u32().to_u64()].to_u32()
+        if c != 0 {
+            if (cell & 0x1000) != 0 { c = flip(c) }
+            c = ((c >> up) << down) & keep
+            let at = eye + i.to_u32().to_u64()
+            b.vip.line[at] = blend(b.vip.line[at], c, pal)
+        }
+        i = i + 1
+    }
+}
+
+/// How a world's background is laid out from maps of 64 by 64 characters.
+@repr(C)
+pub struct Ground { map: u32, wide: u32, mask_x: u32, mask_y: u32, over: u32, over_cell: u32 }
+
+@overflow(wrap)
+fn ground(b: Board, head: u32, over_at: u32) -> Ground {
+    let sy = (head >> 8) & 3
+    let sx0 = (head >> 10) & 3
+    let across = if sx0 + sy > 3 { 3 - sy } else { sx0 }
+    Ground {
+        map: (head & 15) & (((1u32 << (across + sy)) - 1) ^ 15), wide: across,
+        mask_x: (64u32 << sx0) - 1, mask_y: (64u32 << sy) - 1,
+        over: (head >> 7) & 1, over_cell: b.vram[MAPS + over_at.to_u64()].to_u32(),
+    }
+}
+/// The map cell at a character position, wrapping round or filling in beyond the edge.
+@inline(always) @overflow(wrap)
+fn cell_at(b: Board, g: Ground, tx: i32, ty: i32) -> u32 {
+    let x = tx.to_u32()
+    let y = ty.to_u32()
+    if g.over != 0 && ((x & (g.mask_x ^ 0xFFFFFFFF)) | (y & (g.mask_y ^ 0xFFFFFFFF))) != 0 { return g.over_cell }
+    let mx = ((x & g.mask_x) >> 6) & ((1u32 << g.wide) - 1)
+    let my = (y & g.mask_y) >> 6
+    let map = (g.map + (my << g.wide) + mx) & 15
+    b.vram[MAPS + (map * 4096 + (y & 63) * 64 + (x & 63)).to_u64()].to_u32()
+}
+
+/// Draw strip `k` into the frame buffer; returns how many cycles that takes.
+@overflow(wrap)
+fn draw_strip(mut b: Board, k: u32) -> u32 {
+    let fill = (b.vip.bknow * 0x5555).to_u16()
+    for i in 0..768u64 { b.vip.line[i] = fill }
+    let top = (k * 8).to_i32()
+    let group: u32 = 3
+    let time: u32 = 1953
+    let n: u32 = 32
+    while n > 0 {
+        n = n - 1
+        let w = WORLDS + (n * 16).to_u64()
+        let head = b.vram[w].to_u32()
+        if (head & 0x40) != 0 { time = time + 11; break }
+        if (head & 0xC000) == 0 { time = time + 20; continue }
+        let kind = (head >> 12) & 3
+        if kind == 3 {
+            time = time + 27 + objects(mut b, group, top)
+            group = (group - 1) & 3
+            continue
+        }
+        time = time + 31
+        let gy = sx(b.vram[w + 3], 16)
+        let h = sx(b.vram[w + 8], 16) + 1
+        if kind != 2 && h < 8 { h = 8 }
+        let y0 = if gy > top { gy } else { top }
+        let y1 = if gy + h < top + 8 { gy + h } else { top + 8 }
+        if y1 <= y0 { time = time + 4; continue }
+        let g = ground(b, head, b.vram[w + 10].to_u32())
+        time = time + 14 + (match kind { 0 => normal(mut b, g, w, head, top, y0, y1, gy), 1 => biased(mut b, g, w, head, top, y0, y1, gy), _ => affine(mut b, g, w, head, top, y0, y1, gy) })
+    }
+    let to = (b.vip.target * 0x4000 + k).to_u64()
+    for i in 0..384u64 {
+        b.vram[to + i * 32] = b.vip.line[i]
+        b.vram[to + 0x8000 + i * 32] = b.vip.line[384 + i]
+    }
+    time
+}
+
+@overflow(wrap)
+fn normal(mut b: Board, g: Ground, w: u64, head: u32, top: i32, y0: i32, y1: i32, gy: i32) -> u32 {
+    let gx = sx(b.vram[w + 1], 10)
+    let gp = sx(b.vram[w + 2], 10)
+    let mx = sx(b.vram[w + 4], 13)
+    let mp = sx(b.vram[w + 5], 15)
+    let my = sx(b.vram[w + 6], 13)
+    let wide = sx(b.vram[w + 7], 13) + 1
+    let tiles = ((abs32(mp) * 2 + wide + 15) >> 3).to_u32()
+    for eye in 0..2u32 {
+        if (head & (0x8000 >> eye)) == 0 { continue }
+        let x0 = if eye == 0 { gx - gp } else { gx + gp }
+        let u0 = if eye == 0 { mx - mp } else { mx + mp }
+        let from = if x0 < 0 { 0 } else { x0 }
+        let to = if x0 + wide > 384 { 384 } else { x0 + wide }
+        let y = y0
+        while y < y1 {
+            let v = my + y - gy
+            let row = v & 7
+            let end = if y + 8 - row < y1 { y + 8 - row } else { y1 }
+            let up = (row * 2).to_u32()
+            let down = ((y - top) * 2).to_u32()
+            let keep = (0xFFFFu32 >> (16 - (end - y) * 2).to_u32()) << down
+            let x = from - ((u0 + from - x0) & 7)
+            while x < to {
+                let cell = cell_at(b, g, (u0 + x - x0) >> 3, v >> 3)
+                put_char(mut b, cell, b.vip.pal[(cell >> 14).to_u64()], (eye * 384).to_u64(), x, from, to, up, down, keep)
+                x = x + 8
+            }
+            y = end
+        }
+    }
+    let loads: u32 = if ((my + y0 - gy) & 7) + (y1 - y0) > 8 { 2 } else { 1 }
+    loads * (91 + 2 * tiles) + 2 * (y1 - y0).to_u32() * tiles
+}
+
+/// Like a normal world, but every row has its own sideways shift.
+@overflow(wrap)
+fn biased(mut b: Board, g: Ground, w: u64, head: u32, top: i32, y0: i32, y1: i32, gy: i32) -> u32 {
+    let gx = sx(b.vram[w + 1], 10)
+    let gp = sx(b.vram[w + 2], 10)
+    let mx = sx(b.vram[w + 4], 13)
+    let mp = sx(b.vram[w + 5], 15)
+    let my = sx(b.vram[w + 6], 13)
+    let wide = sx(b.vram[w + 7], 13) + 1
+    let param = b.vram[w + 9].to_u32()
+    let y = y0
+    while y < y1 {
+        let at = (param + ((y - gy) * 2).to_u32()) & 0xFFFF
+        let v = my + y - gy
+        let down = ((y - top) * 2).to_u32()
+        for eye in 0..2u32 {
+            if (head & (0x8000 >> eye)) == 0 { continue }
+            let x0 = if eye == 0 { gx - gp } else { gx + gp }
+            let u0 = (if eye == 0 { mx - mp } else { mx + mp }) + sx(b.vram[MAPS + (at | eye).to_u64()], 13)
+            let from = if x0 < 0 { 0 } else { x0 }
+            let to = if x0 + wide > 384 { 384 } else { x0 + wide }
+            let x = from - ((u0 + from - x0) & 7)
+            while x < to {
+                let cell = cell_at(b, g, (u0 + x - x0) >> 3, v >> 3)
+                put_char(mut b, cell, b.vip.pal[(cell >> 14).to_u64()], (eye * 384).to_u64(), x, from, to, ((v & 7) * 2).to_u32(), down, 3u32 << down)
+                x = x + 8
+            }
+        }
+        y = y + 1
+    }
+    (y1 - y0).to_u32() * (98 + 4 * ((abs32(mp) * 2 + wide + 15) >> 3).to_u32())
+}
+
+/// Every row starts somewhere and steps through the background in a straight line.
+@overflow(wrap)
+fn affine(mut b: Board, g: Ground, w: u64, head: u32, top: i32, y0: i32, y1: i32, gy: i32) -> u32 {
+    let gx = sx(b.vram[w + 1], 10)
+    let gp = sx(b.vram[w + 2], 10)
+    let wide = (b.vram[w + 7] & 0x3FF).to_u32().to_i32() + 1
+    let param = b.vram[w + 9].to_u32() & 0xFFF8
+    let y = y0
+    while y < y1 {
+        let at = MAPS + ((param + ((y - gy) * 8).to_u32()) & 0xFFFF).to_u64()
+        let mx = sx(b.vram[at], 16) << 6
+        let mp = sx(b.vram[at + 1], 16)
+        let my = sx(b.vram[at + 2], 16) << 6
+        let dx = sx(b.vram[at + 3], 16)
+        let dy = sx(b.vram[at + 4], 16)
+        let down = ((y - top) * 2).to_u32()
+        for eye in 0..2u32 {
+            if (head & (0x8000 >> eye)) == 0 { continue }
+            let x0 = if eye == 0 { gx - gp } else { gx + gp }
+            let skip = if eye == 0 && mp < 0 { 0 - mp } else if eye == 1 && mp >= 0 { mp } else { 0 }
+            let from = if x0 < 0 { 0 } else { x0 }
+            let to = if x0 + wide > 384 { 384 } else { x0 + wide }
+            let u = mx + dx * (from - x0 + skip)
+            let v = my + dy * (from - x0 + skip)
+            let line = (eye * 384).to_u64()
+            let x = from
+            while x < to {
+                let cell = cell_at(b, g, u >> 12, v >> 12)
+                let px = ((u >> 9) & 7).to_u32()
+                let py = ((v >> 9) & 7).to_u32()
+                if (cell & 0x2000) != 0 { px = px ^ 7 }
+                if (cell & 0x1000) != 0 { py = py ^ 7 }
+                let row = b.vram[(0x3000 + ((cell >> 9) & 3) * 0x4000 + (cell & 511) * 8 + py).to_u64()].to_u32()
+                let c = (row >> (px * 2)) & 3
+                if c != 0 {
+                    let i = line + x.to_u32().to_u64()
+                    let shade = (b.vip.pal[(cell >> 14).to_u64()] >> (c * 2)) & 3
+                    b.vip.line[i] = ((b.vip.line[i].to_u32() & ((3u32 << down) ^ 0xFFFF)) | (shade << down)).to_u16()
+                }
+                u = u + dx
+                v = v + dy
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+    (y1 - y0).to_u32() * (80 + 4 * wide.to_u32())
+}
+
+/// One group of objects, last to first.
+@overflow(wrap)
+fn objects(mut b: Board, group: u32, top: i32) -> u32 {
+    let i = b.vip.spt[group.to_u64()]
+    let stop = if group == 0 { 1023 } else { b.vip.spt[(group - 1).to_u64()] }
+    let time: u32 = 0
+    loop {
+        let o = OBJECTS + (i * 4).to_u64()
+        let raw = (b.vram[o + 2] & 0xFF).to_u32().to_i32()
+        let y = if raw > 0xE0 { raw - 256 } else { raw }
+        time = time + 1
+        if y < top + 8 && y + 8 > top {
+            let flags = b.vram[o + 1].to_u32()
+            let cell = b.vram[o + 3].to_u32()
+            let jx = sx(b.vram[o], 10)
+            let jp = sx(b.vram[o + 1], 10)
+            let up: u32 = if y < top { ((top - y) * 2).to_u32() } else { 0 }
+            let down: u32 = if y > top { ((y - top) * 2).to_u32() } else { 0 }
+            let pal = b.vip.pal[(4 + (cell >> 14)).to_u64()]
+            if (flags & 0x8000) != 0 { put_char(mut b, cell, pal, 0, jx - jp, 0, 384, up, down, 0xFFFF) }
+            if (flags & 0x4000) != 0 { put_char(mut b, cell, pal, 384, jx + jp, 0, 384, up, down, 0xFFFF) }
+            time = time + 60
+        }
+        if i == ((stop + 1) & 1023) { break }
+        i = (i - 1) & 1023
+    }
+    time
+}

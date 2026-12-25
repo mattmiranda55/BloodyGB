@@ -1,0 +1,292 @@
+/// Everything on the memory bus except the VIP and VSU: work RAM, cartridge, timer, controller, link.
+namespace bloodyvb
+
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF
+/// Interrupt lines in `Board.irq`; the bit number is the level.
+const IRQ_TIMER: u32 = 2
+const IRQ_LINK: u32 = 8
+const IRQ_VIP: u32 = 16
+
+@repr(C)
+pub struct Board {
+    /// CPU cycles since power-on, and when the main loop must stop to look at the hardware.
+    now: u64, next: u64,
+    irq: u32,
+    frames: u32, frame_done: u32,
+    wcr: u32,
+    /// Timer: when the current 20 us tick began, ticks into the 100 us step, counter and reload.
+    tick_t: u64, tick: u32, count: u32, reload: u32, tcr: u32, tz: u32,
+    /// Controller: buttons now, what the last read caught, and when a hardware read ends.
+    keys: u32, keys_new: u32, keys_t: u64,
+    pad: u32, pad_latch: u32, pad_n: u32, scr: u32, pad_t: u64,
+    /// Link port, with nothing plugged in.
+    ccr: u32, ccsr: u32, cdtr: u32, cdrr: u32, com_t: u64, com_irq: u32,
+    /// Has the game written to cartridge RAM since the host last asked?
+    dirty: u32,
+    /// Host choice of picture: 0 left eye, 1 right eye, 2 both.
+    view: u32,
+    vip: Vip,
+    vsu: Vsu,
+    wram: [u32; 16384],
+    sram: [u8; 65536],
+    vram: [u16; 131072],
+}
+
+@inline(always) @overflow(wrap)
+fn rom_wait(b: Board) -> u64 { if (b.wcr & 1) != 0 { 1 } else { 2 } }
+@inline(always) @overflow(wrap)
+fn code_wait(b: Board, at: u32) -> u64 { if (at & 0x07000000) == 0x07000000 { rom_wait(b) } else { 1 } }
+
+/// Index of a halfword of video memory, following the second copy of the characters.
+@inline(always) @overflow(wrap)
+fn vram_at(a: u32) -> u64 {
+    if a < 0x40000 { (a >> 1).to_u64() } else { (0x3000 + ((a >> 13) & 3) * 0x4000 + ((a >> 1) & 0xFFF)).to_u64() }
+}
+
+/// An instruction halfword. Code only ever runs from ROM or RAM.
+@inline(always) @overflow(wrap)
+fn code(b: Board, rom: [u16], at: u32) -> u32 {
+    if (at & 0x07000000) == 0x07000000 { return rom[((at >> 1).to_u64()) & (rom.len() - 1)].to_u32() }
+    code_elsewhere(b, at)
+}
+@inline(never) @overflow(wrap)
+fn code_elsewhere(b: Board, at: u32) -> u32 {
+    match (at >> 24) & 7 {
+        5 => (b.wram[((at >> 2) & 0x3FFF).to_u64()] >> ((at & 2) * 8)) & 0xFFFF
+        6 => sram16(b, at)
+        0 => {
+            let a = at & 0x7FFFE
+            if a < 0x40000 || a >= 0x78000 { b.vram[vram_at(a)].to_u32() } else { 0 }
+        }
+        _ => 0
+    }
+}
+fn sram16(b: Board, at: u32) -> u32 {
+    let i = (at & 0xFFFE).to_u64()
+    b.sram[i].to_u32() | (b.sram[i + 1].to_u32() << 8)
+}
+
+@inline(always) @overflow(wrap)
+fn read16(mut b: Board, rom: [u16], at: u32) -> u32 {
+    if ((at >> 24) & 7) == 5 { return (b.wram[((at >> 2) & 0x3FFF).to_u64()] >> ((at & 2) * 8)) & 0xFFFF }
+    read_far(mut b, rom, at)
+}
+@inline(always) @overflow(wrap)
+fn read32(mut b: Board, rom: [u16], at: u32) -> u32 {
+    if ((at >> 24) & 7) == 5 { return b.wram[((at >> 2) & 0x3FFF).to_u64()] }
+    let a = at & 0xFFFFFFFC
+    let lo = read_far(mut b, rom, a)
+    lo | (read_far(mut b, rom, a + 2) << 16)
+}
+@inline(always) @overflow(wrap)
+fn read8(mut b: Board, rom: [u16], at: u32) -> u32 { (read16(mut b, rom, at) >> ((at & 1) * 8)) & 0xFF }
+
+@inline(never) @overflow(wrap)
+fn read_far(mut b: Board, rom: [u16], at: u32) -> u32 {
+    match (at >> 24) & 7 {
+        7 => {
+            b.now = b.now + rom_wait(b)
+            if rom.len() == 0 { return 0 }
+            rom[((at >> 1).to_u64()) & (rom.len() - 1)].to_u32()
+        }
+        0 => {
+            let a = at & 0x7FFFE
+            if a < 0x40000 || a >= 0x78000 { return b.vram[vram_at(a)].to_u32() }
+            if a >= 0x5E000 && a < 0x60000 { return vip_read(b, a) }
+            0
+        }
+        6 => sram16(b, at)
+        2 => if (at & 2) == 0 { read_port(mut b, at) } else { 0 }
+        _ => 0
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn write16(mut b: Board, at: u32, v: u32) {
+    if ((at >> 24) & 7) == 5 {
+        let i = ((at >> 2) & 0x3FFF).to_u64()
+        let s = (at & 2) * 8
+        b.wram[i] = (b.wram[i] & ((0xFFFFu32 << s) ^ 0xFFFFFFFF)) | ((v & 0xFFFF) << s)
+        return
+    }
+    write_far(mut b, at & 0xFFFFFFFE, v, 2)
+}
+@inline(always) @overflow(wrap)
+fn write32(mut b: Board, at: u32, v: u32) {
+    if ((at >> 24) & 7) == 5 { b.wram[((at >> 2) & 0x3FFF).to_u64()] = v; return }
+    write_far(mut b, at & 0xFFFFFFFC, v, 2)
+    write_far(mut b, (at & 0xFFFFFFFC) + 2, v >> 16, 2)
+}
+@inline(always) @overflow(wrap)
+fn write8(mut b: Board, at: u32, v: u32) {
+    if ((at >> 24) & 7) == 5 {
+        let i = ((at >> 2) & 0x3FFF).to_u64()
+        let s = (at & 3) * 8
+        b.wram[i] = (b.wram[i] & ((0xFFu32 << s) ^ 0xFFFFFFFF)) | ((v & 0xFF) << s)
+        return
+    }
+    write_far(mut b, at, v, 1)
+}
+
+@inline(never) @overflow(wrap)
+fn write_far(mut b: Board, at: u32, v: u32, size: u32) {
+    match (at >> 24) & 7 {
+        0 => {
+            let a = at & 0x7FFFF
+            if a < 0x40000 || a >= 0x78000 {
+                let i = vram_at(a)
+                if size == 2 { b.vram[i] = v.to_u16() } else {
+                    let s = (a & 1) * 8
+                    b.vram[i] = ((b.vram[i].to_u32() & (0xFF00 >> s)) | ((v & 0xFF) << s)).to_u16()
+                }
+                if i < 0x10000 && (i & 0x3000) == 0x3000 { b.vip.stale[((i >> 5) & 0x600) | ((i >> 3) & 0x1FF)] = 1 }
+            } else if a >= 0x5E000 && a < 0x60000 {
+                // Byte writes still write a whole register.
+                vip_write(mut b, a & 0x7FFFE, if size == 1 && (a & 1) != 0 { (v & 0xFF) << 8 } else { v & 0xFFFF })
+            }
+        }
+        1 => { vsu_write(mut b, at, v) }
+        2 => { if (at & 3) == 0 { write_port(mut b, at, v & 0xFF) } }
+        6 => {
+            let i = (at & 0xFFFF).to_u64()
+            b.sram[i] = v.to_u8()
+            if size == 2 { b.sram[i | 1] = (v >> 8).to_u8() }
+            b.dirty = 1
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn read_port(mut b: Board, at: u32) -> u32 {
+    match at & 0x3C {
+        0x00 => b.ccr | 0x6D
+        0x04 => b.ccsr | 0x60
+        0x08 => b.cdtr
+        0x0C => b.cdrr
+        0x10 => b.pad & 0xFF
+        0x14 => b.pad >> 8
+        0x18 => { timer_sync(mut b); b.count & 0xFF }
+        0x1C => { timer_sync(mut b); b.count >> 8 }
+        0x20 => { timer_sync(mut b); b.tcr | 0xE4 }
+        0x24 => b.wcr | 0xFC
+        0x28 => b.scr | 0x4C
+        _ => 0
+    }
+}
+@overflow(wrap)
+fn write_port(mut b: Board, at: u32, v: u32) {
+    match at & 0x3C {
+        0x00 => {
+            let busy = b.ccr & 2
+            b.ccr = (v & 0x90) | busy
+            if (v & 0x80) != 0 { b.com_irq = b.com_irq & 2 }
+            if (v & 4) != 0 && busy == 0 { b.ccr = b.ccr | 2 }
+            // Our own clock runs even with nobody there; somebody else's never ticks.
+            b.com_t = if (b.ccr & 0x12) != 2 { NEVER } else if busy == 0 || b.com_t == NEVER { b.now + 3200 } else { b.com_t }
+            link_line(mut b)
+        }
+        0x04 => {
+            b.ccsr = (v & 0x9A) | (b.ccsr & 4) | ((v >> 1) & 1)
+            if (v & 0x80) != 0 { b.com_irq = b.com_irq & 1 }
+            link_line(mut b)
+        }
+        0x08 => { b.cdtr = v }
+        0x18 | 0x1C => {
+            timer_sync(mut b)
+            b.reload = if (at & 4) == 0 { (b.reload & 0xFF00) | v } else { (b.reload & 0xFF) | (v << 8) }
+            let was = b.count
+            b.count = b.reload
+            b.tick_t = b.now
+            b.tick = 0
+            if was != 0 { timer_zero(mut b) }
+            b.next = 0
+        }
+        0x20 => {
+            timer_sync(mut b)
+            let old = b.tcr
+            // Switching to the fast clock mid-step finishes the step at once.
+            if (old & 0x10) == 0 && (v & 0x10) != 0 && b.tick != 0 && (old & 1) != 0 { timer_step(mut b, 1) }
+            let clear = (v & 4) != 0 && !((old & 1) != 0 && (v & 1) == 0) && (b.count != 0 || (old & 1) == 0)
+            b.tcr = (v & 0x19) | (b.tcr & 2)
+            if clear { b.tcr = b.tcr & 0x1D; b.tz = 0 }
+            if (v & 8) == 0 { b.tz = 0 }
+            timer_line(mut b)
+        }
+        0x24 => { b.wcr = v & 3 }
+        0x28 => {
+            let old = b.scr
+            b.scr = (v & 0xB1) | (old & 2)
+            if (v & 1) != 0 { b.scr = b.scr & 0xFD; b.pad_t = NEVER }
+            else if (v & 4) != 0 && (old & 2) == 0 { b.scr = b.scr | 2; b.pad_t = b.now + 10240 }
+            if (v & 0x20) != 0 { b.pad_latch = pad_now(mut b); b.pad_n = 0 }
+            else if (v & 0x10) != 0 && (old & 0x10) == 0 {
+                b.pad_n = b.pad_n + 1
+                if b.pad_n == 16 { b.pad = b.pad_latch }
+            }
+            b.next = 0
+        }
+        _ => {}
+    }
+}
+
+/// The controller's 16 bits. Bit 1 marks a standard controller.
+@overflow(wrap)
+fn pad_now(mut b: Board) -> u32 {
+    if b.now >= b.keys_t { b.keys = b.keys_new; b.keys_t = NEVER }
+    (b.keys & 0xFFFC) | 2
+}
+
+fn link_line(mut b: Board) { b.irq = (b.irq & (IRQ_LINK ^ 0xFF)) | (if b.com_irq != 0 { IRQ_LINK } else { 0 }); b.next = 0 }
+@overflow(wrap)
+fn link_done(mut b: Board) {
+    b.com_t = NEVER
+    b.ccr = b.ccr & 0xFD
+    b.cdrr = 0
+    let level = (b.ccsr >> 3) & b.ccsr & 1
+    b.ccsr = (b.ccsr & 0xFB) | (level << 2)
+    if (b.ccr & 0x80) == 0 { b.com_irq = b.com_irq | 1 }
+    if (b.ccsr & 0x80) == 0 && ((b.ccsr >> 4) & 1) == level { b.com_irq = b.com_irq | 2 }
+    link_line(mut b)
+}
+
+fn timer_line(mut b: Board) { b.irq = (b.irq & (IRQ_TIMER ^ 0xFF)) | (if b.tz != 0 { IRQ_TIMER } else { 0 }); b.next = 0 }
+fn timer_zero(mut b: Board) {
+    if b.count != 0 { return }
+    if (b.tcr & 1) != 0 { b.tcr = b.tcr | 2 }
+    if (b.tcr & 9) == 9 { b.tz = 1; timer_line(mut b) }
+}
+/// Count down `n` steps. Zero lasts one step, then the reload value comes back.
+@overflow(wrap)
+fn timer_step(mut b: Board, n0: u32) {
+    let n = n0
+    while n > 0 {
+        if b.count == 0 {
+            b.count = b.reload
+            n = n - 1
+            if b.count == 0 { b.tcr = b.tcr | 2; return }
+        } else {
+            let k = if b.count < n { b.count } else { n }
+            b.count = b.count - k
+            n = n - k
+            timer_zero(mut b)
+        }
+    }
+}
+@overflow(wrap)
+fn timer_sync(mut b: Board) {
+    let n = ((b.now - b.tick_t) / 400).to_u32()
+    if n == 0 { return }
+    b.tick_t = b.tick_t + n.to_u64() * 400
+    let slow = b.tick + n
+    b.tick = slow % 5
+    if (b.tcr & 1) != 0 { timer_step(mut b, if (b.tcr & 0x10) != 0 { n } else { slow / 5 }) }
+}
+/// When the counter will next reach zero, if anyone wants to hear about it.
+@overflow(wrap)
+fn timer_next(b: Board) -> u64 {
+    if (b.tcr & 9) != 9 { return NEVER }
+    let steps = if b.count != 0 { b.count } else if b.reload != 0 { b.reload + 1 } else { return NEVER }
+    let ticks = if (b.tcr & 0x10) != 0 { steps } else { steps * 5 - b.tick }
+    b.tick_t + ticks.to_u64() * 400
+}

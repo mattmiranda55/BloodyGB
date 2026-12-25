@@ -1,0 +1,90 @@
+/// Floating point: IEEE single precision, except that denormals, infinities and NaNs are errors.
+namespace bloodyvb
+
+fn reserved(v: u32) -> bool {
+    let e = (v >> 23) & 0xFF
+    (v & 0x7FFFFFFF) != 0 && (e == 0 || e == 0xFF)
+}
+@overflow(wrap)
+fn float_error(mut c: Cpu, mut b: Board, flag: u32, code: u32) {
+    c.sys = c.sys | flag
+    c.pc = c.pc - 4
+    raise(mut c, mut b, code, 0xFFFFFF60, c.pc)
+}
+/// Carry follows the sign, and zero is never negative.
+fn float_flags(mut c: Cpu, v: u32) {
+    c.f = if (v & 0x7FFFFFFF) == 0 { Z } else if (v >> 31) != 0 { S | CY } else { 0 }
+}
+
+/// 2^-192: an overflowing result keeps its fraction but has this much taken off its exponent.
+const SHRINK: u64 = 0x33F0000000000000
+
+@overflow(wrap)
+fn float(mut c: Cpu, mut b: Board, op: u32, d: u32, s: u32) {
+    let x = get(c, d)
+    let y = get(c, s)
+    match op {
+        2 => {
+            slow(mut c, mut b, 6)
+            let r = y.to_i32().to_f32()
+            if r.to_f64() != y.to_i32().to_f64() { c.sys = c.sys | FPR }
+            set(mut c, d, r.to_bits())
+            float_flags(mut c, r.to_bits())
+        }
+        3 | 11 => {
+            slow(mut c, mut b, 9)
+            if reserved(y) { float_error(mut c, mut b, FRO, 0xFF60); return }
+            let v = std.f32.from_bits(y).to_f64()
+            let r = if op == 3 { v.round_ties_even() } else { v.trunc() }
+            if r > 2147483647.0 || r < -2147483648.0 { float_error(mut c, mut b, FIV, 0xFF70); return }
+            if r != v { c.sys = c.sys | FPR }
+            let i = r.to_i32().to_u32()
+            set(mut c, d, i)
+            c.f = (c.f & CY) | zs(i)
+        }
+        0 => {
+            slow(mut c, mut b, 7)
+            if reserved(x) || reserved(y) { float_error(mut c, mut b, FRO, 0xFF60); return }
+            let p = std.f32.from_bits(x)
+            let q = std.f32.from_bits(y)
+            c.f = if p == q { Z } else if p < q { S | CY } else { 0 }
+        }
+        4 | 5 | 6 | 7 => { arithmetic(mut c, mut b, op, d, x, y) }
+        _ => { b.now = b.now + 1; illegal(mut c, mut b, 4) }
+    }
+}
+
+@overflow(wrap)
+fn arithmetic(mut c: Cpu, mut b: Board, op: u32, d: u32, x: u32, y0: u32) {
+    slow(mut c, mut b, match op { 4 => 9, 5 => 12, 6 => 8, _ => 44 })
+    if reserved(x) || reserved(y0) { float_error(mut c, mut b, FRO, 0xFF60); return }
+    let y = if op == 5 { y0 ^ 0x80000000 } else { y0 }
+    if op == 7 && (y & 0x7FFFFFFF) == 0 {
+        if (x & 0x7FFFFFFF) == 0 { float_error(mut c, mut b, FIV, 0xFF70) } else { float_error(mut c, mut b, FZD, 0xFF68) }
+        return
+    }
+    let p = std.f32.from_bits(x).to_f64()
+    let q = std.f32.from_bits(y).to_f64()
+    // Double precision holds products exactly and is wide enough to round sums and quotients once.
+    let w: f64 = match op { 6 => p * q, 7 => p / q, _ => p + q }
+    let r = w.to_f32().to_bits()
+    let inexact = false
+    let over = (r & 0x7FFFFFFF) == 0x7F800000
+    if over { r = (w * std.f64.from_bits(SHRINK)).to_f32().to_bits() }
+    let back = if over { std.f32.from_bits(r).to_f64() / std.f64.from_bits(SHRINK) } else { std.f32.from_bits(r).to_f64() }
+    if op == 7 { inexact = back * q != p }
+    else if op == 6 { inexact = back != w }
+    else {
+        let t = w - p
+        inexact = (p - (w - t)) + (q - t) != 0.0 || back != w
+    }
+    if reserved(r) || ((r & 0x7FFFFFFF) == 0 && w != 0.0) {
+        r = r & 0x80000000
+        c.sys = c.sys | FUD
+        inexact = true
+    }
+    if inexact { c.sys = c.sys | FPR }
+    set(mut c, d, r)
+    float_flags(mut c, r)
+    if over { float_error(mut c, mut b, FOV, 0xFF64) }
+}

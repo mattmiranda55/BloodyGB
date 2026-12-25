@@ -1,0 +1,206 @@
+/// Sound: five wavetable channels, the fifth with sweep and modulation, and one noise channel.
+///
+/// Samples are the exact average of each channel over the sample period, as in BloodyGB.
+namespace bloodyvb
+
+@repr(C)
+pub struct Voice {
+    on: u32, auto: u32, len: u32, len_t: u32,
+    left: u32, right: u32,
+    /// As written, and as changed by sweep or modulation.
+    freq: u32, pitch: u32,
+    env: u32, env_reload: u32, env_ctl: u32, env_len: u32, env_dir: u32, env_t: u32, ev1: u32,
+    wave: u32, pos: u32,
+    /// Cycles until the next step of the waveform, and the level now.
+    t: u32, out: u32,
+}
+@repr(C)
+pub struct Vsu {
+    t: u64,
+    v: [Voice; 6],
+    waves: [u8; 160], mods: [u8; 32],
+    swp: u32, swp_t: u32, mod_pos: u32, mod_done: u32, swp_next: u32,
+    lfsr: u32,
+    frac: u32,
+    cap_l: f32, cap_r: f32,
+    mute: u32,
+    n: u32,
+    buf: [f32; 4096],
+}
+
+@overflow(wrap)
+fn period(s: Vsu, i: u64) -> u32 { (2048 - s.v[i].pitch) * (if i == 5 { 40 } else { 4 }) }
+
+@inline(always) @overflow(wrap)
+fn voice_out(mut s: Vsu, i: u64) {
+    s.v[i].out = if i == 5 { if (s.lfsr & 1) != 0 { 63 } else { 0 } }
+        else if s.v[i].wave > 4 { 0 }
+        else { s.waves[(s.v[i].wave * 32 + s.v[i].pos).to_u64()].to_u32() }
+}
+@overflow(wrap)
+fn voice_step(mut s: Vsu, i: u64) {
+    if i == 5 {
+        let tap: u32 = match (s.v[5].ev1 >> 4) & 7 { 0 => 14, 1 => 10, 2 => 13, 3 => 4, 4 => 8, 5 => 6, 6 => 9, _ => 11 }
+        let bit = ((s.lfsr >> 7) ^ (s.lfsr >> tap) ^ 1) & 1
+        s.lfsr = ((s.lfsr << 1) | bit) & 0x7FFF
+    } else { s.v[i].pos = (s.v[i].pos + 1) & 31 }
+    voice_out(mut s, i)
+}
+fn amp(level: u32, env: u32) -> u32 { if level == 0 || env == 0 { 0 } else { ((level * env) >> 3) + 1 } }
+
+/// Work out the next frequency for channel 5; too high a sweep stops the channel, even switched off.
+@overflow(wrap)
+fn sweep_plan(mut s: Vsu) {
+    let now = s.v[4].pitch
+    if (s.v[4].ev1 & 0x10) != 0 {
+        let m = s.mods[(s.mod_pos & 31).to_u64()].to_i8().to_i32().to_u32()
+        s.swp_next = (s.v[4].freq + m) & 0x7FF
+        return
+    }
+    let k = now >> (s.swp & 7)
+    let to = if (s.swp & 8) != 0 { now + k } else if now >= k { now - k } else { 0 }
+    if to > 2047 { s.v[4].on = 0 }
+    s.swp_next = to
+}
+@overflow(wrap)
+fn sweep_step(mut s: Vsu) {
+    if (s.v[4].ev1 & 0x40) != 0 && (s.swp & 0x70) != 0 {
+        if (s.v[4].ev1 & 0x10) != 0 {
+            if s.mod_done == 0 {
+                s.v[4].pitch = s.swp_next
+                s.mod_pos = s.mod_pos + 1
+                if s.mod_pos == 32 { s.mod_pos = 0; if (s.v[4].ev1 & 0x20) == 0 { s.mod_done = 1 } }
+            }
+        } else { s.v[4].pitch = s.swp_next }
+    }
+    sweep_plan(mut s)
+}
+fn sweep_len(s: Vsu) -> u32 {
+    let n = (s.swp >> 4) & 7
+    (if n == 0 { 8 } else { n }) * (if (s.swp & 0x80) != 0 { 153600 } else { 19200 })
+}
+
+/// Move the slow timers on by a sample's worth of cycles.
+@overflow(wrap)
+fn voice_timers(mut s: Vsu, i: u64, n: u32) {
+    s.v[i].len_t = s.v[i].len_t + n
+    if s.v[i].len_t >= 76800 {
+        s.v[i].len_t = s.v[i].len_t - 76800
+        if s.v[i].auto != 0 { if s.v[i].len == 0 { s.v[i].on = 0 } else { s.v[i].len = s.v[i].len - 1 } }
+    }
+    s.v[i].env_t = s.v[i].env_t + n
+    if s.v[i].env_t >= 307200 * (s.v[i].env_len + 1) {
+        s.v[i].env_t = 0
+        if (s.v[i].ev1 & 1) != 0 {
+            let e = s.v[i].env
+            s.v[i].env = if s.v[i].env_dir == 0 && e > 0 { e - 1 } else if s.v[i].env_dir != 0 && e < 15 { e + 1 }
+                else if (s.v[i].ev1 & 2) != 0 { s.v[i].env_reload } else { e }
+        }
+    }
+    if i == 4 {
+        s.swp_t = s.swp_t + n
+        let len = sweep_len(s)
+        if s.swp_t >= len { s.swp_t = s.swp_t - len; sweep_step(mut s) }
+    }
+}
+
+/// A 48 kHz sample is 416 2/3 cycles.
+@overflow(wrap)
+fn vsu_sync(mut b: Board) {
+    while b.vsu.t + 417 <= b.now {
+        b.vsu.frac = b.vsu.frac + 2
+        let n: u32 = 416
+        if b.vsu.frac >= 3 { b.vsu.frac = b.vsu.frac - 3; n = 417 }
+        b.vsu.t = b.vsu.t + n.to_u64()
+        let l: u32 = 0
+        let r: u32 = 0
+        for i in 0..6u64 {
+            if b.vsu.v[i].on == 0 { continue }
+            let left = n
+            let sum: u32 = 0
+            let p = period(b.vsu, i)
+            while left >= b.vsu.v[i].t {
+                sum = sum + b.vsu.v[i].out * b.vsu.v[i].t
+                left = left - b.vsu.v[i].t
+                b.vsu.v[i].t = p
+                voice_step(mut b.vsu, i)
+            }
+            b.vsu.v[i].t = b.vsu.v[i].t - left
+            sum = sum + b.vsu.v[i].out * left
+            if ((b.vsu.mute >> i.to_u32()) & 1) == 0 {
+                l = l + sum * amp(b.vsu.v[i].left, b.vsu.v[i].env)
+                r = r + sum * amp(b.vsu.v[i].right, b.vsu.v[i].env)
+            }
+            voice_timers(mut b.vsu, i, n)
+        }
+        // The output passes through a capacitor, which removes the steady part.
+        let scale: f32 = 1.0 / (416.66667 * 6000.0)
+        let fl = l.to_f32() * scale
+        let fr = r.to_f32() * scale
+        b.vsu.cap_l = b.vsu.cap_l + (fl - b.vsu.cap_l) * 0.00095
+        b.vsu.cap_r = b.vsu.cap_r + (fr - b.vsu.cap_r) * 0.00095
+        let k = b.vsu.n.to_u64()
+        if k < 2048 {
+            b.vsu.buf[k * 2] = fl - b.vsu.cap_l
+            b.vsu.buf[k * 2 + 1] = fr - b.vsu.cap_r
+            b.vsu.n = b.vsu.n + 1
+        }
+    }
+}
+
+@overflow(wrap)
+fn vsu_write(mut b: Board, at: u32, v32: u32) {
+    vsu_sync(mut b)
+    let a = at & 0x7FC
+    let v = v32 & 0xFF
+    if a < 0x280 {
+        // Waveforms can only change while everything is silent.
+        for i in 0..6u64 { if b.vsu.v[i].on != 0 { return } }
+        b.vsu.waves[(a >> 2).to_u64()] = (v & 63).to_u8()
+        return
+    }
+    if a < 0x300 { if b.vsu.v[4].on == 0 { b.vsu.mods[((a >> 2) & 31).to_u64()] = v.to_u8() }; return }
+    if a < 0x400 { return }
+    if a == 0x580 { if (v & 1) != 0 { for i in 0..6u64 { b.vsu.v[i].on = 0 } }; return }
+    let i = ((a >> 6) & 15).to_u64()
+    if i > 5 { return }
+    match a & 0x3C {
+        0x00 => {
+            b.vsu.v[i].on = v >> 7
+            b.vsu.v[i].auto = (v >> 5) & 1
+            b.vsu.v[i].len = v & 31
+            b.vsu.v[i].len_t = 0
+            b.vsu.v[i].env_t = 0
+            b.vsu.v[i].pos = 0
+            b.vsu.v[i].t = period(b.vsu, i)
+            if i == 4 { b.vsu.swp_t = 0; b.vsu.mod_pos = 0; b.vsu.mod_done = 0; sweep_plan(mut b.vsu) }
+            if i == 5 { b.vsu.lfsr = 0 }
+            voice_out(mut b.vsu, i)
+        }
+        0x04 => { b.vsu.v[i].left = v >> 4; b.vsu.v[i].right = v & 15 }
+        0x08 => {
+            b.vsu.v[i].freq = (b.vsu.v[i].freq & 0x700) | v
+            b.vsu.v[i].pitch = (b.vsu.v[i].pitch & 0x700) | v
+            if i == 4 { sweep_plan(mut b.vsu) }
+        }
+        0x0C => {
+            b.vsu.v[i].freq = (b.vsu.v[i].freq & 0xFF) | ((v & 7) << 8)
+            b.vsu.v[i].pitch = (b.vsu.v[i].pitch & 0xFF) | ((v & 7) << 8)
+            if i == 4 { sweep_plan(mut b.vsu) }
+        }
+        0x10 => {
+            b.vsu.v[i].env = v >> 4
+            b.vsu.v[i].env_reload = v >> 4
+            b.vsu.v[i].env_dir = (v >> 3) & 1
+            b.vsu.v[i].env_len = v & 7
+        }
+        0x14 => {
+            b.vsu.v[i].ev1 = v
+            if i == 4 { sweep_plan(mut b.vsu) }
+            if i == 5 { b.vsu.lfsr = 0; voice_out(mut b.vsu, 5) }
+        }
+        0x18 => { b.vsu.v[i].wave = v & 15; if i < 5 { voice_out(mut b.vsu, i) } }
+        0x1C => { if i == 4 { b.vsu.swp = v; sweep_plan(mut b.vsu) } }
+        _ => {}
+    }
+}

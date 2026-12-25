@@ -1,0 +1,190 @@
+/// The video processor's registers and its two timelines: showing one frame buffer to each eye in
+/// turn, 50 times a second, while drawing the next picture into the other in 28 strips of 8 rows.
+namespace bloodyvb
+
+const SCANERR: u32 = 1
+const LFBEND: u32 = 2
+const RFBEND: u32 = 4
+const GAMESTART: u32 = 8
+const FRAMESTART: u32 = 0x10
+const SBHIT: u32 = 0x2000
+const XPEND: u32 = 0x4000
+const TIMEERR: u32 = 0x8000
+
+@repr(C)
+pub struct Vip {
+    pending: u32, enable: u32,
+    dpctrl: u32, brta: u32, brtb: u32, brtc: u32, rest: u32, frmcyc: u32,
+    xpctrl: u32, spt: [u32; 4], pal: [u32; 8], bkcol: u32, bknow: u32,
+    /// Display: start of this frame, next step and its time, and whether light comes out.
+    frame_t: u64, phase: u32, disp_t: u64, lit: u32, shown: u32, busy: u32, cta: u32,
+    /// Drawing: next strip and its time.
+    game: u32, drawing: u32, strip: u32, strip_t: u64, draw_t: u64, late: u32, target: u32,
+    /// Characters turned sideways, to draw a column of 8 dots at once; `stale` ones changed since.
+    turned: [u16; 16384], stale: [u8; 2048],
+    /// The strip being drawn: per eye, 384 columns of 8 dots.
+    line: [u16; 768],
+    /// What each eye last saw, as brightness.
+    light: [u8; 172032],
+}
+
+/// The display's steps within a frame. Each eye's picture appears a twelfth at a time.
+const L_START: u32 = 1
+const L_END: u32 = 13
+const CLOCK_LOW: u32 = 14
+const R_START: u32 = 15
+const R_END: u32 = 27
+@overflow(wrap)
+fn phase_time(p: u32) -> u64 {
+    let t: u32 = if p == 0 { 0 } else if p < L_END { 60000 + (p - L_START) * 8333 } else if p == L_END { 160000 }
+     else if p == CLOCK_LOW { 200000 } else if p < R_END { 260000 + (p - R_START) * 8333 }
+     else if p == R_END { 360000 } else { 400000 }
+    t.to_u64()
+}
+
+fn vip_line(mut b: Board) {
+    b.irq = (b.irq & (IRQ_VIP ^ 0xFF)) | (if (b.vip.pending & b.vip.enable) != 0 { IRQ_VIP } else { 0 })
+    b.next = 0
+}
+
+@overflow(wrap)
+fn vip_read(b: Board, a: u32) -> u32 {
+    match a & 0xFE {
+        0x00 => b.vip.pending
+        0x02 => b.vip.enable
+        0x20 => (b.vip.dpctrl & 0x702) | 0x40 | (b.vip.busy << 2) | (if b.vip.phase <= CLOCK_LOW { 0x80 } else { 0 })
+        0x24 => b.vip.brta
+        0x26 => b.vip.brtb
+        0x28 => b.vip.brtc
+        0x2A => b.vip.rest
+        0x2E => b.vip.frmcyc
+        0x30 => b.vip.cta
+        0x40 => {
+            let at = if b.vip.strip == 0 { 0 } else { b.vip.strip - 1 }
+            (at << 8) | (b.vip.xpctrl & 2) | (b.vip.late << 4)
+                | (if b.vip.drawing != 0 { 4 << b.vip.target } else { 0 })
+                | (if b.vip.drawing != 0 && b.now - b.vip.strip_t < 1120 { 0x8000 } else { 0 })
+        }
+        0x44 => 2
+        0x48 | 0x4A | 0x4C | 0x4E => b.vip.spt[((a >> 1) & 3).to_u64()]
+        0x60 | 0x62 | 0x64 | 0x66 | 0x68 | 0x6A | 0x6C | 0x6E => b.vip.pal[((a >> 1) & 7).to_u64()]
+        0x70 => b.vip.bkcol
+        _ => 0
+    }
+}
+@overflow(wrap)
+fn vip_write(mut b: Board, a: u32, v: u32) {
+    match a & 0xFE {
+        0x02 => { b.vip.enable = v & 0xE01F; vip_line(mut b) }
+        0x04 => { b.vip.pending = b.vip.pending & (v ^ 0xFFFFFFFF); vip_line(mut b) }
+        0x22 => {
+            b.vip.dpctrl = v & 0x702
+            if (v & 1) != 0 {
+                b.vip.pending = b.vip.pending & 0x6000
+                b.vip.enable = b.vip.enable & 0x6000
+                vip_line(mut b)
+            }
+        }
+        0x24 => { b.vip.brta = v & 0xFF }
+        0x26 => { b.vip.brtb = v & 0xFF }
+        0x28 => { b.vip.brtc = v & 0xFF }
+        0x2A => { b.vip.rest = v & 0xFF }
+        0x2E => { b.vip.frmcyc = v & 15 }
+        0x42 => {
+            b.vip.xpctrl = v & 0x1F02
+            if (v & 1) != 0 {
+                b.vip.xpctrl = b.vip.xpctrl & 0x1F00
+                b.vip.drawing = 0
+                b.vip.draw_t = NEVER
+                b.vip.pending = b.vip.pending & 0x1F
+                b.vip.enable = b.vip.enable & 0x1F
+                vip_line(mut b)
+            }
+        }
+        0x48 | 0x4A | 0x4C | 0x4E => { b.vip.spt[((a >> 1) & 3).to_u64()] = v & 0x3FF }
+        0x60 | 0x62 | 0x64 | 0x66 | 0x68 | 0x6A | 0x6C | 0x6E => { b.vip.pal[((a >> 1) & 7).to_u64()] = v & 0xFC }
+        0x70 => { b.vip.bkcol = v & 3 }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn frame_start(mut b: Board) {
+    b.vip.frame_t = b.vip.disp_t
+    b.frames = b.frames + 1
+    b.frame_done = 1
+    b.vip.lit = if (b.vip.dpctrl & 0x202) == 0x202 { 1 } else { 0 }
+    if b.vip.lit == 0 { for i in 0..172032u64 { b.vip.light[i] = 0 } }
+    b.vip.pending = b.vip.pending | FRAMESTART
+    if b.vip.game < b.vip.frmcyc { b.vip.game = b.vip.game + 1; return }
+    b.vip.game = 0
+    b.vip.pending = b.vip.pending | GAMESTART
+    if b.vip.drawing != 0 { b.vip.late = 1; b.vip.pending = b.vip.pending | TIMEERR; return }
+    if (b.vip.xpctrl & 2) == 0 { return }
+    // What was just drawn goes on show, and the other buffer gets the next picture.
+    b.vip.target = b.vip.shown
+    b.vip.shown = b.vip.shown ^ 1
+    b.vip.drawing = 1
+    b.vip.late = 0
+    b.vip.strip = 0
+    b.vip.draw_t = b.vip.disp_t
+    b.vip.strip_t = b.vip.disp_t
+}
+
+@overflow(wrap)
+fn display_step(mut b: Board) {
+    let p = b.vip.phase
+    if p == 0 { frame_start(mut b) }
+    else if p == CLOCK_LOW {}
+    else if b.vip.lit != 0 {
+        let right = p >= R_START
+        let k = p - (if right { R_START } else { L_START })
+        if k == 0 { b.vip.busy = (if right { 2 } else { 1 }) << (b.vip.shown * 2) }
+        if k < 12 { show(mut b, if right { 1 } else { 0 }, k * 32) }
+        else {
+            b.vip.busy = 0
+            b.vip.pending = b.vip.pending | (if right { RFBEND } else { LFBEND })
+        }
+    }
+    b.vip.phase = if p == R_END { 0 } else { p + 1 }
+    b.vip.disp_t = b.vip.frame_t + phase_time(p + 1)
+    vip_line(mut b)
+}
+
+/// Turn 32 columns of the frame buffer into light. A dot's brightness is how long its LED is on,
+/// times how often the column table repeats it; past 128 the eye sees no difference.
+@overflow(wrap)
+fn show(mut b: Board, eye: u32, x0: u32) {
+    let base = (eye * 0x8000 + b.vip.shown * 0x4000).to_u64()
+    let out = (eye * 86016).to_u64()
+    let table = (0x1EE00 + eye * 0x100).to_u64()
+    for x in x0.to_u64()..(x0 + 32).to_u64() {
+        let again = (b.vram[table + 0xAF - x / 4] >> 8).to_u32() + 1
+        let level: [u32; 4] = [0, b.vip.brta * again, b.vip.brtb * again, (b.vip.brta + b.vip.brtb + b.vip.brtc) * again]
+        let dots: [u8; 4] = [0, bright(level[1]), bright(level[2]), bright(level[3])]
+        for y8 in 0..28u64 {
+            let w = b.vram[base + x * 32 + y8]
+            for k in 0..8u64 { b.vip.light[out + (y8 * 8 + k) * 384 + x] = dots[((w >> (k * 2).to_u16()) & 3).to_u64()] }
+        }
+    }
+}
+@overflow(wrap)
+fn bright(v: u32) -> u8 { if v > 127 { 255 } else { (v * 2).to_u8() } }
+
+@overflow(wrap)
+fn draw_step(mut b: Board) {
+    if b.vip.strip == 28 {
+        b.vip.drawing = 0
+        b.vip.draw_t = NEVER
+        b.vip.pending = b.vip.pending | XPEND
+        vip_line(mut b)
+        return
+    }
+    let k = b.vip.strip
+    if k == ((b.vip.xpctrl >> 8) & 31) { b.vip.pending = b.vip.pending | SBHIT; vip_line(mut b) }
+    b.vip.strip_t = b.vip.draw_t
+    let cost = draw_strip(mut b, k)
+    b.vip.bknow = b.vip.bkcol
+    b.vip.draw_t = b.vip.draw_t + cost.to_u64()
+    b.vip.strip = k + 1
+}
